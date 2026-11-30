@@ -1,43 +1,27 @@
 # Publish a release from CI-built artifacts without a local download/upload
-# round trip. Artifacts are fetched from the successful Build Windows and Build
-# Android arm64 runs of this branch and attached to the release directly.
+# round trip. Triggered by pushing a v*-windows tag on this branch; the release
+# body is read from docs/release-desktop.md at that tag.
 #
-# Run manually from the Actions tab on windows-remote-client after the notes
-# have been reviewed. Inputs:
-#   tag          release tag, e.g. v1.5.1-windows
-#   title        release title
-#   notes        release body (Markdown)
-#   prerelease   mark as prerelease (default true)
+#   write docs/release-desktop.md  (the reviewed notes)
+#   git add docs/release-desktop.md && git commit -m "release: <tag> notes"
+#   git tag <tag> && git push mine <tag>
+#
+# The artifacts are fetched from the latest successful Build Windows and Build
+# Android arm64 runs of windows-remote-client and attached directly.
 
 name: Release
 
 on:
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Release tag (e.g. v1.5.1-windows)'
-        required: true
-        type: string
-      title:
-        description: 'Release title'
-        required: true
-        type: string
-      notes:
-        description: 'Release notes (Markdown)'
-        required: true
-        type: string
-      prerelease:
-        description: 'Mark as prerelease'
-        required: false
-        default: true
-        type: boolean
+  push:
+    tags:
+      - 'v*-windows'
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: release-${{ inputs.tag }}
+  group: release-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -48,13 +32,15 @@ jobs:
       contents: write
       actions: read
     steps:
-      - name: Check tag is free
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Check tag is free as a release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ github.ref_name }}
         run: |
-          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
-            echo "::error::tag ${TAG} already exists"
+          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" >/dev/null 2>&1; then
+            echo "::error::release ${TAG} already exists"
             exit 1
           fi
 
@@ -62,7 +48,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          BRANCH: ${{ github.ref_name }}
+          BRANCH: windows-remote-client
         run: |
           python3 - <<'PY'
           import os, json, urllib.request, urllib.error
@@ -118,14 +104,11 @@ jobs:
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
-          TITLE: ${{ inputs.title }}
-          NOTES: ${{ inputs.notes }}
-          PRERELEASE: ${{ inputs.prerelease }}
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          printf '%s\n' "$NOTES" > notes.md
-          flags=(--title "$TITLE" --notes-file notes.md)
-          if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); fi
-          gh release create "$TAG" dist/*.zip "${flags[@]}"
+          version="${TAG#v}"; version="${version%-windows}"
+          title="DSH Go ${version} · Windows / Android 验证构建"
+          gh release create "$TAG" dist/*.zip \
+            --title "$title" --notes-file docs/release-desktop.md --prerelease
           echo "published: $(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" -q .html_url)"
