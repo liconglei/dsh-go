@@ -64,7 +64,9 @@ class _RemoteScreenState extends ConsumerState<RemoteScreen> {
     // was read (it is read once at start). Signed out: nothing to do. After
     // the first frame: providers can't change while the tree builds.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(ref.read(relayAccountProvider.notifier).refresh());
+      if (!mounted) return;
+      unawaited(ref.read(hostsProvider.notifier).ready);
+      unawaited(ref.read(relayAccountProvider.notifier).refresh());
     });
   }
 
@@ -154,6 +156,7 @@ class _RemoteScreenState extends ConsumerState<RemoteScreen> {
     // section, and neither carries the other's fields.
     final ssh = ref.watch(hostsProvider.select((s) => s.sshHosts));
     final http = ref.watch(hostsProvider.select((s) => s.httpHosts));
+    final readFailed = ref.watch(hostsProvider.select((s) => s.readError != null));
     final active = ref.watch(activeHostProvider);
     final (signedIn, refreshing) = ref.watch(
       relayAccountProvider.select((a) => (a.value?.signedIn ?? false, a.value?.refreshing ?? false)),
@@ -179,6 +182,14 @@ class _RemoteScreenState extends ConsumerState<RemoteScreen> {
           title: l10n.remoteSshHosts,
           footer: Text(l10n.remoteSshRequirements),
           children: [
+            if (readFailed)
+              SettingsTile(
+                key: const ValueKey('retry-ssh-host-list'),
+                icon: AppIcons.refresh,
+                title: l10n.commonRetry,
+                subtitle: l10n.commonFailedTryAgain,
+                onTap: () => unawaited(ref.read(hostsProvider.notifier).ready),
+              ),
             for (final h in ssh)
               _SshRow(
                 config: h,
