@@ -33,11 +33,17 @@ Geometry ReadGeometry() {
   }
   g.maximized = ::GetPrivateProfileIntW(L"Window", L"maximized", 0, path.c_str()) != 0;
 
-  // A resolution change or undocked monitor must not start the window offscreen.
-  RECT workarea{};
-  ::SystemParametersInfoW(SPI_GETWORKAREA, 0, &workarea, 0);
-  if (g.x < workarea.left - 8 || g.y < workarea.top - 8 ||
-      g.x > workarea.right - 64 || g.y > workarea.bottom - 64) {
+  // A resolution change or undocked monitor must not start the window
+  // offscreen. Check against the virtual desktop (all monitors), not the
+  // primary work area: a saved position on a secondary monitor is legitimate
+  // even though it lies outside the primary monitor's coordinates.
+  const int vx = ::GetSystemMetrics(SM_XVIRTUALSCREEN);
+  const int vy = ::GetSystemMetrics(SM_YVIRTUALSCREEN);
+  const int vw = ::GetSystemMetrics(SM_CXVIRTUALSCREEN);
+  const int vh = ::GetSystemMetrics(SM_CYVIRTUALSCREEN);
+  if (vw <= 0 || vh <= 0 ||
+      g.x < vx - 8 || g.y < vy - 8 ||
+      g.x > vx + vw - 64 || g.y > vy + vh - 64) {
     g.x = 10;
     g.y = 10;
   }

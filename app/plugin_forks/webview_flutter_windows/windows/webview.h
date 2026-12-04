@@ -7,6 +7,7 @@
 #include <winrt/base.h>
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -355,6 +356,9 @@ class Webview {
   WebMessageReceivedCallback web_message_received_callback_;
   PermissionRequestedCallback permission_requested_callback_;
   FileChooserRequestedCallback file_chooser_requested_callback_;
+  // CDP callbacks (e.g. DOM.describeNode) outlive this object; they capture
+  // this flag and stop before touching members once destruction begins.
+  std::shared_ptr<bool> alive_;
   DevtoolsProtocolEventCallback devtools_protocol_event_callback_;
   ContainsFullScreenElementChangedCallback
       contains_fullscreen_element_changed_callback_;

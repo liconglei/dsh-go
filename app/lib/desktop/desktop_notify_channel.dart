@@ -101,12 +101,12 @@ class DesktopNotifyChannel extends NotifyChannel {
     visibility.value = true;
     for (var attempt = 0; attempt < 3; attempt++) {
       try {
-        if (await windowManager.isVisible()) {
-          await windowManager.focus();
-          break;
-        }
+        // show() restores a minimized window; isVisible() is still true for
+        // a minimized one, so checking it here would skip the restore and
+        // open the conversation behind an invisible window.
         await windowManager.show();
         await windowManager.focus();
+        break;
       } catch (e) {
         debugPrint('desktop notify: reveal attempt $attempt failed: $e');
       }

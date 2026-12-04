@@ -128,7 +128,8 @@ Webview::Webview(
       host_(host),
       hwnd_(hwnd),
       flutter_view_hwnd_(flutter_view_hwnd),
-      owns_window_(owns_window) {
+      owns_window_(owns_window),
+      alive_(std::make_shared<bool>(true)) {
   webview_controller_ =
       composition_controller_.try_query<ICoreWebView2Controller3>();
 
@@ -171,6 +172,7 @@ Webview::~Webview() {
   // LostFocus, and by destruction time the owning bridge's event sink may
   // already be gone.
   focus_changed_callback_ = nullptr;
+  *alive_ = false;
   if (webview_controller_) {
     // Explicitly close the controller so WebView2 tears down the browser
     // windows that were reparented into the Flutter view's window tree.
@@ -260,7 +262,9 @@ bool Webview::EnableFileChooserInterception() {
 
 void Webview::DescribeFileChooserNode(int mode,
                                       const std::string& backend_node_id) {
-  const auto notify = [this, mode, backend_node_id](std::string node_json) {
+  auto alive = alive_;
+  const auto notify = [this, alive, mode, backend_node_id](std::string node_json) {
+    if (!*alive) return;
     if (file_chooser_requested_callback_) {
       file_chooser_requested_callback_(mode, backend_node_id, node_json);
     }

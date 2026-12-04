@@ -31,6 +31,10 @@ class WebviewBridge {
   std::unique_ptr<flutter::TextureVariant> flutter_texture_;
   std::unique_ptr<TextureBridge> texture_bridge_;
   std::unique_ptr<Webview> webview_;
+  // Shared with async callbacks that outlive this bridge (e.g. the native
+  // file chooser). Destruction clears the flag; a late callback must not
+  // touch webview_ after it has been torn down.
+  std::shared_ptr<bool> alive_;
   std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> event_sink_;
   std::unique_ptr<flutter::EventChannel<flutter::EncodableValue>>
       event_channel_;

@@ -435,9 +435,13 @@ class WindowsWebViewWidget extends PlatformWebViewWidget {
   @override
   Widget build(BuildContext context) {
     final controller = params.controller as WindowsWebViewController;
-    final native = controller.native;
     // Kick off native creation on first build; all later builds are no-ops.
     controller.startInitialization();
+    return _WebView2Lease(controller: controller, child: _texture(controller));
+  }
+
+  Widget _texture(WindowsWebViewController controller) {
+    final native = controller.native;
     // The native WebView2 controller is a ValueNotifier whose isInitialized
     // flips asynchronously. Webview() renders an empty box until then and does
     // not listen for the flip itself, so rebuild when it becomes ready.
@@ -447,4 +451,31 @@ class WindowsWebViewWidget extends PlatformWebViewWidget {
           value.isInitialized ? win.Webview(native, key: params.key) : const SizedBox.expand(),
     );
   }
+}
+
+/// Disposes the native WebView2 controller when the widget leaves the tree.
+///
+/// `win.Webview`'s own dispose does not dispose its controller, and the
+/// cross-platform WebViewGuard finds no `webViewIdentifier` on this adapter,
+/// so without this lease every replaced or closed WebView leaves a live
+/// renderer running the remote page (and its stream) until the process exits.
+class _WebView2Lease extends StatefulWidget {
+  const _WebView2Lease({required this.controller, required this.child});
+
+  final WindowsWebViewController controller;
+  final Widget child;
+
+  @override
+  State<_WebView2Lease> createState() => _WebView2LeaseState();
+}
+
+class _WebView2LeaseState extends State<_WebView2Lease> {
+  @override
+  void dispose() {
+    unawaited(widget.controller.native.dispose().catchError((Object _) {}));
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }

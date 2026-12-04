@@ -196,7 +196,9 @@ WebviewBridge::WebviewBridge(flutter::BinaryMessenger* messenger,
                              flutter::TextureRegistrar* texture_registrar,
                              GraphicsContext* graphics_context,
                              std::unique_ptr<Webview> webview)
-    : webview_(std::move(webview)), texture_registrar_(texture_registrar) {
+    : webview_(std::move(webview)),
+      alive_(std::make_shared<bool>(true)),
+      texture_registrar_(texture_registrar) {
   texture_bridge_ =
       std::make_unique<TextureBridgeGpu>(graphics_context, webview_->surface());
 
@@ -259,6 +261,7 @@ WebviewBridge::~WebviewBridge() {
   // destroy the sink first, leaving that callback with a dangling reference.
   event_sink_ = nullptr;
   webview_ = nullptr;
+  *alive_ = false;
 }
 
 void WebviewBridge::RegisterEventHandlers() {
@@ -439,11 +442,14 @@ void WebviewBridge::OnFileChooserRequested(int mode,
       {"node", node_json}});
 
   // backend_node_id is borrowed from the CDP callback; capture by value for
-  // the async round trip to Dart.
+  // the async round trip to Dart. alive keeps the callbacks from touching a
+  // torn-down bridge if the page closes while the native picker is open.
+  auto alive = alive_;
   method_channel_->InvokeMethod(
       "fileChooserRequested", std::move(args),
       std::make_unique<flutter::MethodResultFunctions<flutter::EncodableValue>>(
-          [this, backend_node_id](const flutter::EncodableValue* result) {
+          [this, alive, backend_node_id](const flutter::EncodableValue* result) {
+            if (!*alive) return;
             std::vector<std::string> paths;
             if (auto list = std::get_if<flutter::EncodableList>(result)) {
               for (const auto& item : *list) {
@@ -460,11 +466,13 @@ void WebviewBridge::OnFileChooserRequested(int mode,
             }
             webview_->SetFileInputFiles(backend_node_id, paths);
           },
-          [this, backend_node_id](const std::string&, const std::string&,
-                                  const flutter::EncodableValue*) {
+          [this, alive, backend_node_id](const std::string&, const std::string&,
+                                         const flutter::EncodableValue*) {
+            if (!*alive) return;
             webview_->CancelFileChooser(backend_node_id);
           },
-          [this, backend_node_id]() {
+          [this, alive, backend_node_id]() {
+            if (!*alive) return;
             webview_->CancelFileChooser(backend_node_id);
           }));
 }
