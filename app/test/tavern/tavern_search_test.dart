@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:dsh_app/tavern/tavern_preview.dart';
 import 'package:dsh_app/tavern/tavern_provider.dart';
 import 'package:dsh_app/ui/tavern/tavern_chat_page.dart';
@@ -83,7 +85,7 @@ void main() {
   testWidgets('a word finds every message with it, newest first, and says how many', (tester) async {
     final (tavern, chat) = await _chat(tester);
     await _pump(tester, tavern, TavernSearchPage(chatId: chat));
-    expect(find.textContaining('所有分支'), findsOneWidget);
+    expect(find.textContaining('全部分支'), findsOneWidget);
 
     await _type(tester, '地下室');
     expect(find.text('找到 3 条，新的在前'), findsOneWidget);
@@ -99,7 +101,7 @@ void main() {
     await _type(tester, '码头');
     expect(find.text('没有找到「码头」'), findsOneWidget);
     await _type(tester, '');
-    expect(find.textContaining('所有分支'), findsOneWidget);
+    expect(find.textContaining('全部分支'), findsOneWidget);
   });
 
   testWidgets('a hit opens whole, and copies', (tester) async {
@@ -119,6 +121,29 @@ void main() {
     await tester.pumpAndSettle();
     expect(copied, ['地下室在哪？']);
     expect(find.text('已复制'), findsOneWidget);
+  });
+
+  testWidgets('a hit opens the same message after a preceding alternative is removed', (tester) async {
+    final tavern = PreviewTavern(tick: Duration.zero);
+    final chat = (await tester.runAsync(() => tavern.createChat('sample-innkeeper')))!;
+    final root = (await tavern.path(chat)).last.nodeId;
+    final previous = await tavern.sendOnly(chat, 'older alternative');
+    await tavern.selectNode(chat, root);
+    final target = await tavern.sendOnly(chat, 'search target');
+    await tavern.selectNode(chat, root);
+    await tavern.sendOnly(chat, 'later alternative');
+
+    const home = SizedBox(key: ValueKey('search-home'));
+    await _pump(tester, tavern, home);
+    unawaited(Navigator.of(tester.element(find.byWidget(home))).push(TavernSearchPage.route(chat)));
+    await tester.pumpAndSettle();
+    await _type(tester, 'search target');
+    await tester.tap(find.byKey(ValueKey('tavern-chat-search-hit-${target.nodeId}')));
+    await tester.pumpAndSettle();
+    await tavern.deleteMessage(chat, previous.nodeId);
+    await tester.tap(find.byKey(const ValueKey('tavern-chat-search-go')));
+    await tester.pumpAndSettle();
+    expect((await tavern.path(chat)).last.nodeId, target.nodeId);
   });
 
   testWidgets('舞台 › 本局 opens the search', (tester) async {

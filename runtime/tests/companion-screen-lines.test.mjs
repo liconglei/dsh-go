@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { mkdir, readdir, rename, rmdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { createCompanionRoutes } from '../bridge/dsh-go-bridge/lib/companion/routes.js';
 import { createCompanionScreenLines } from '../bridge/dsh-go-bridge/lib/companion/screen-lines.js';
+import { createCompanionPhoneOwnership } from '../bridge/dsh-go-bridge/lib/companion/phone-ownership.js';
 import { createFixture, loadEngine, textResponse } from './fixtures/companion-recall-engine.mjs';
 
 const options = { skip: !process.env.DSH_PREFIX && 'DSH_PREFIX must name the patched runtime', timeout: 10000 };
@@ -80,6 +82,22 @@ test('Host and remote codecs keep screen lines disjoint from ordinary prompts', 
   }
 });
 
+test('Host and remote codecs retain optional screen detail in both modes', options, async () => {
+  const engine = await loadEngine();
+  const load = file => import(pathToFileURL(join(engine.base, 'dsh-api-session-controller/lib', file)));
+  const { TYPERT } = await load('typert.host.js');
+  const { TYPERT_REMOTE } = await load('typert.remote-client.js');
+  const request = { kind: 'companion-screen-line', ...line('codec-screen-detail'), saw: '阿舟又把结局剪成悬念' };
+  for (const method of [TYPERT.invocations.find(item => item.method === 'prompt'),
+    TYPERT_REMOTE.methods['session/prompt']]) {
+    for (const strict of [false, true]) {
+      const codec = method.input({ strict }).create();
+      assert.deepEqual(codec.parse({ request }), { request });
+      assert.throws(() => codec.parse({ request: { ...request, saw: 4 } }));
+    }
+  }
+});
+
 test('Gateway writes a full-companion line without dispatching a user prompt', options, async t => {
   const f = await rpcFixture(t), item = line(f.agent.id);
   const request = { kind: 'companion-screen-line', ...item };
@@ -122,6 +140,95 @@ test('first-bound phone lines keep their unbound id and precede the real user pr
   const user = f.agent.session.snapshotEvents().find(event => event.type === 'user/message');
   assert(screen.seq < user.seq);
   assert.deepEqual(f.prompts, [], 'screen admission never dispatches the ordinary prompt command');
+});
+
+test('a phone-bound clean room keeps screen speech before its first real user preparation', options, async t => {
+  const httpFetch = globalThis.fetch;
+  const f = await fixture(t);
+  f.ctx.provide('connection', { admit: () => ({ peer: { principal: { kind: 'owner' } } }) });
+  let preparations = 0, queries = 0;
+  const prepare = f.promptContext.prepare;
+  f.promptContext.prepare = (...args) => { preparations++; return prepare(...args); };
+  const routes = createCompanionRoutes({ ctx: f.ctx, promptContext: f.promptContext,
+    store: { ...f.store, async getContext() { queries++; throw Error('Phone binding must not query Host memory'); } },
+    send: (res, status, body) => {
+      res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body));
+    } });
+  const server = createServer((req, res) => routes.handle(req, res, new URL(req.url, 'http://local').pathname));
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(async () => {
+    await routes.dispose(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
+  });
+  const post = async (endpoint, body) => {
+    const response = await httpFetch(`http://127.0.0.1:${server.address().port}/dsh-go/v1/companion/${endpoint}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  const agent = f.agent, session = agent.session, before = session.seq, requestId = 'first-user-after-restart';
+  const phone = { archiveId: 'restarted-phone', controlRevision: 4, historyAfterSeq: 7 };
+  const binding = { sessionId: agent.id, ...phone };
+  assert.deepEqual(await post('phone-memory/bind', binding), { status: 200, body: binding });
+  assert.equal(preparations, 0); assert.equal(queries, 0);
+  assert.equal(session.seq, before + 1); assert.equal(f.requests.length, 0);
+  assert.equal(session.eventAt(before).type, 'plugin:dsh-go/companion-phone-ownership');
+  assert.equal(session.eventAt(before).ignorable, true);
+  assert.equal(f.promptContext.captureMemory(agent).allowed, false, 'a bound room never queries Host memory');
+  const capability = f.promptContext.info(agent);
+  assert.equal(capability.memoryMode, 'phone'); assert.equal(capability.profileRevision, 0);
+  assert.equal(f.promptContext.profile(agent), undefined);
+  const usage = f.promptContext.usageSnapshot({ instanceId: capability.instanceId, sessionId: agent.id, requestId });
+  assert.equal(usage.state, 'unknown'); assert.deepEqual(usage.gaps, ['not-retained']);
+  const item = line(agent.id, '新房间里一起看到的结尾真意外。');
+  assert.equal((await post('screen-lines', item)).body.status, 'appended');
+  const block = JSON.stringify({ type: 'companion_memory', version: 3, scope: 'real', items: [] });
+  assert.equal((await post('prompt-context', {
+    v: 1, instanceId: capability.instanceId, sessionId: agent.id, requestId, events: [],
+    phoneMemory: { ...phone, block },
+  })).status, 200);
+  const human = '我也没想到是这个结尾。';
+  agent.followup(f.engine.llm.createUserMessage({ source: { kind: 'user', rpcId: requestId },
+    content: [{ type: 'text', text: human }] }));
+  await agent.whenIdle();
+  assert.equal(agent.session, session); assert.equal(f.ctx.agents.get(agent.id), agent);
+  assert.equal(preparations, 1); assert.equal(queries, 0); assert.equal(f.requests.length, 1);
+  assert.equal(f.requests[0].sessionId, agent.id);
+  assert(JSON.stringify(f.requests[0].body.messages).includes(item.text));
+  assert(JSON.stringify(f.requests[0].body.messages).includes(human));
+  const [screen] = screenEvents(session);
+  const user = session.snapshotEvents().find(event => event.type === 'user/message');
+  assert.equal(screen.data.message.id, item.id); assert.equal(screen.data.saidAtUtc, item.saidAtUtc);
+  assert(screen.seq < user.seq); assert.equal(user.data.source.rpcId, requestId);
+});
+
+test('a room that cannot take phone ownership leaves the bound generation alone', options, async t => {
+  const f = await fixture(t);
+  const phone = { archiveId: 'shared-phone', controlRevision: 4, historyAfterSeq: 7 };
+  const bound = { sessionId: f.agent.id, ...phone };
+  assert.deepEqual(f.promptContext.bindPhone(f.agent, bound), bound);
+  const { agent: spoken } = await f.createAgent('SPOKEN_BEFORE_BINDING');
+  assert.equal((await f.screen.append(line(spoken.id))).status, 'appended');
+  assert.throws(() => f.promptContext.bindPhone(spoken, { sessionId: spoken.id, ...phone, controlRevision: 5 }),
+    error => error.code === 'companion/memory-context-stale');
+  assert.deepEqual(f.promptContext.bindPhone(f.agent, bound), bound, 'the refused room did not retire the bound one');
+});
+
+test('forking a phone-owned Session does not inherit its phone ownership', options, async t => {
+  const f = await fixture(t);
+  const phone = { archiveId: 'forked-phone', controlRevision: 4, historyAfterSeq: 7 };
+  f.promptContext.bindPhone(f.agent, { sessionId: f.agent.id, ...phone });
+  assert.equal((await f.screen.append(line(f.agent.id))).status, 'appended');
+  assert.equal(await f.ctx.sessions.flush(f.agent.session), true);
+  const fork = f.ctx.sessions.fork(f.agent.session, undefined, 'PHONE_OWNERSHIP_FORK');
+  assert.equal(fork.header.isSeeded, true);
+  assert.equal(fork.inheritedEventCount, f.agent.session.seq);
+  const inherited = fork.snapshotEvents().find(event => event.type === 'plugin:dsh-go/companion-phone-ownership');
+  assert.equal(inherited.data.sessionId, f.agent.id, 'the real fork copies the parent record');
+  const ownership = await createCompanionPhoneOwnership(f.ctx);
+  assert.deepEqual(ownership.read(f.agent.session), phone);
+  assert.equal(ownership.read(fork), undefined, 'a copied record is not ownership of the child');
+  assert.throws(() => ownership.bind(fork, phone), error => error.code === 'companion/memory-context-stale');
+  assert.equal(f.requests.length, 0);
 });
 
 for (const selected of [false, true]) {
@@ -234,8 +341,42 @@ test('screen RPC uses the existing Agent queue and drops a peer retired during r
   const pending = f.call({ kind: 'companion-screen-line', ...line(f.agent.id) });
   await reached.promise;
   await f.owner.dispose(); releaseResolve.resolve();
-  assert.deepEqual(await pending, { accepted: true });
+  await assert.rejects(pending, error => error.code === 'companion/screen-line-dropped');
   assert.equal(screenEvents(f.agent.session).length, 1);
+  assert.deepEqual(f.prompts, []);
+  assert.equal(f.requests.length, 0);
+});
+
+test('a connected peer can replay a screen line after its resolved Agent was replaced', options, async t => {
+  const reached = Promise.withResolvers(), release = Promise.withResolvers();
+  let held = false;
+  const f = await rpcFixture(t, { resolveAgent: async (_id, { agent }) => {
+    if (held) { reached.resolve(); await release.promise; }
+    return { agent };
+  } });
+  t.after(release.resolve);
+  const saved = line(f.agent.id), pending = line(f.agent.id);
+  assert.equal((await f.screen.append(saved)).status, 'appended');
+  await f.ctx.sessions.flush(f.agent.session);
+
+  held = true;
+  const receipt = f.call({ kind: 'companion-screen-line', ...pending });
+  await reached.promise;
+  await f.disposeAgent();
+  const resumed = await f.ctx.agents.resume({ resumeSessionId: f.agent.id, agentOptions: f.route,
+    setup: async agentCtx => { await f.ctx.agentPresets.mount(agentCtx, 'dsh-go-companion-full'); } });
+  assert.notEqual(resumed.agent, f.agent);
+  assert.equal(f.ctx.agents.get(pending.sessionId), resumed.agent);
+  assert.equal(f.owner.signal.aborted, false);
+  release.resolve();
+  await assert.rejects(receipt, error => error.code === 'companion/screen-line-dropped');
+  assert.deepEqual(screenEvents(f.agent.session).map(event => event.data.message.id), [saved.id]);
+  assert.deepEqual(screenEvents(resumed.agent.session).map(event => event.data.message.id), [saved.id]);
+  held = false;
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual(await f.call({ kind: 'companion-screen-line', ...pending }), { accepted: true });
+  }
+  assert.deepEqual(screenEvents(resumed.agent.session).map(event => event.data.message.id), [saved.id, pending.id]);
   assert.deepEqual(f.prompts, []);
   assert.equal(f.requests.length, 0);
 });
@@ -277,6 +418,87 @@ test('screen line is ordinary durable assistant history without a new model call
   assert.notEqual(resumed.agent, f.agent);
   assert.equal((await replacement.append(item)).status, 'duplicate', 'cold Agent reconstructs dedup from stored history');
   assert.equal(screenEvents(resumed.agent.session).length, 1);
+});
+
+test('a repeated screen line reaches storage after its first checkpoint fails', options, async t => {
+  const f = await fixture(t), saved = line(f.agent.id, '已经存好的那句。'), item = line(f.agent.id);
+  assert.equal((await f.screen.append(saved)).status, 'appended');
+  const root = join(f.home, 'sessions');
+  const logs = (await readdir(root, { recursive: true })).filter(name => name.endsWith('.jsonl'));
+  assert.equal(logs.length, 1);
+  const log = join(root, logs[0]), held = log + '-held';
+  await rename(log, held);
+  try {
+    // Only the temporary session log is unwritable. Keep its real owner and admission state live.
+    await mkdir(log);
+    assert.equal((await f.screen.append(item)).status, 'dropped');
+    assert.equal(screenEvents(f.agent.session).length, 2);
+    assert.equal((await f.screen.append(saved)).status, 'duplicate', 'the earlier line is already durable');
+  } finally {
+    await rmdir(log);
+    await rename(held, log);
+  }
+  async function diskIds() {
+    const reader = await f.ctx.sessionPersistence.open(f.agent.id, 'read');
+    try {
+      const log = await reader.read();
+      return log.events.filter(event => event.type === 'assistant/message')
+        .map(event => event.data.message.id);
+    } finally { await reader.close(); }
+  }
+  assert.deepEqual(await diskIds(), [saved.id]);
+  assert.equal((await f.screen.append(item)).status, 'duplicate');
+  assert.deepEqual(await diskIds(), [saved.id, item.id], 'retrying the same ID must checkpoint the existing line');
+  assert.equal(screenEvents(f.agent.session).length, 2);
+  assert.equal(f.requests.length, 0);
+});
+
+test('screen detail survives JSONL and cold replay without changing the spoken words', options, async t => {
+  const f = await rpcFixture(t);
+  const item = { ...line(f.agent.id, '阿舟这回又卖关子！'), saw: '阿舟又把结局剪成悬念' };
+  assert.deepEqual(await f.call({ kind: 'companion-screen-line', ...item }), { accepted: true });
+  assert.equal(f.requests.length, 0);
+  const [event] = screenEvents(f.agent.session);
+  assert.equal(event.data.saw, item.saw);
+  assert.deepEqual(event.data.message.content, [{ type: 'text', text: item.text }]);
+  assert.equal((await f.screen.append({ ...item, saw: '重试不能改掉原来的细节' })).status, 'duplicate');
+  assert.equal(screenEvents(f.agent.session)[0].data.saw, item.saw);
+  const reader = await f.ctx.sessionPersistence.open(f.agent.id, 'read');
+  try {
+    const read = await reader.read();
+    const restored = f.engine.session.Session.fromRestore(f.agent.id, read.events, reader.header,
+      reader.inheritedEventCount, read.eventState);
+    assert.equal(screenEvents(restored)[0].data.saw, item.saw);
+    assert.deepEqual(restored.deriveMessages().find(message => message.id === item.id).content,
+      [{ type: 'text', text: item.text }]);
+  } finally { await reader.close(); }
+  await f.send(f.agent, '你说的是哪条视频？');
+  assert.equal(f.requests.length, 1);
+  assert(JSON.stringify(f.requests[0].body.messages).includes(item.saw), 'the actual provider receives the observed detail');
+  assert.deepEqual(screenEvents(f.agent.session)[0].data.message.content, [{ type: 'text', text: item.text }]);
+  assert.deepEqual(f.prompts, [], 'the screen RPC itself never entered ordinary prompt admission');
+  await f.disposeAgent();
+  const resumed = await f.ctx.agents.resume({ resumeSessionId: f.agent.id, agentOptions: f.route,
+    setup: async agentCtx => { await f.ctx.agentPresets.mount(agentCtx, 'dsh-go-companion-full'); } });
+  const replacement = createCompanionScreenLines({ ctx: f.ctx });
+  t.after(() => replacement.dispose());
+  assert.equal((await replacement.append(item)).status, 'duplicate');
+  await f.send(resumed.agent, '结尾怎么剪的来着？');
+  assert.equal(f.requests.length, 2);
+  assert(JSON.stringify(f.requests[1].body.messages).includes(item.saw), 'cold Agent history still supplies the same detail');
+  assert.deepEqual(screenEvents(resumed.agent.session)[0].data.message.content, [{ type: 'text', text: item.text }]);
+});
+
+test('HTTP screen detail accepts twenty Unicode scalars and rejects malformed values', options, async t => {
+  const f = await fixture(t);
+  const item = { ...line(f.agent.id), saw: '鲸'.repeat(19) + '🐋' };
+  assert.equal((await f.screen.append(item)).status, 'appended');
+  assert.equal(screenEvents(f.agent.session)[0].data.saw, item.saw);
+  for (const saw of [null, 7, {}, '鲸'.repeat(20) + '🐋', 'bad\u0000detail', '\ud800']) {
+    await assert.rejects(f.screen.append({ ...line(f.agent.id), saw }),
+      error => error.code === 'companion/invalid-request');
+  }
+  assert.equal(screenEvents(f.agent.session).length, 1);
 });
 
 test('running turn finishes before queued lines, which retain time order', options, async t => {

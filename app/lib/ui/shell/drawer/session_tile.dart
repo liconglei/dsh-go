@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../../../l10n/l10n.dart';
 import '../../../state/session_attention_state.dart';
+import '../../common/pressable.dart';
 import '../../common/status_dot.dart';
 import '../../theme/app_icons.dart';
 import '../../theme/theme.dart';
@@ -111,14 +112,17 @@ class _SessionTileState extends State<SessionTile> {
         onTap: widget.onTap,
         onLongPress: widget.onLongPress,
         excludeSemantics: true,
-        child: Material(
-          type: MaterialType.transparency,
-          child: InkWell(
-            onTap: widget.onTap,
-            onLongPress: widget.onLongPress,
-            onSecondaryTapDown: widget.onSecondaryTap == null
-                ? null
-                : (details) => widget.onSecondaryTap!(details.globalPosition),
+        child: Pressable(
+          scale: 0.985,
+          behavior: HitTestBehavior.translucent,
+          child: Material(
+            type: MaterialType.transparency,
+            child: InkWell(
+              onTap: widget.onTap,
+              onLongPress: widget.onLongPress,
+              onSecondaryTapDown: widget.onSecondaryTap == null
+                  ? null
+                  : (details) => widget.onSecondaryTap!(details.globalPosition),
               customBorder: shape,
               // Ink (not a container's decoration), so the splash draws over the
               // fill; the fill fades in and out.
@@ -142,16 +146,16 @@ class _SessionTileState extends State<SessionTile> {
                   children: [
                     _CheckSlot(selecting: widget.selecting, selected: widget.selected),
                     Expanded(
-                      child: Text(
-                        widget.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodyLarge?.copyWith(
+                      child: AnimatedDefaultTextStyle(
+                        duration: AppMotion.of(context, AppMotion.quick),
+                        curve: AppMotion.std,
+                        style: theme.textTheme.bodyLarge!.copyWith(
                           fontSize: 15,
                           height: 1.4,
                           color: scheme.onSurface,
                           fontWeight: widget.current && !widget.selecting ? FontWeight.w600 : FontWeight.w400,
                         ),
+                        child: Text(widget.title, maxLines: 1, overflow: TextOverflow.ellipsis),
                       ),
                     ),
                     if (widget.pinned) ...[
@@ -172,7 +176,8 @@ class _SessionTileState extends State<SessionTile> {
             ),
           ),
         ),
-      );
+      ),
+    );
   }
 }
 

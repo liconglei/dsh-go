@@ -2536,6 +2536,7 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
               text: result.text,
               warnings: result.warnings,
               replacements: result.replacements,
+              depthLimits: result.depthLimits,
               superseded: result.superseded || !current(),
             ),
           );
@@ -2711,6 +2712,7 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
             ),
         ],
         replacements: rendered.replacements,
+        depthLimits: rendered.depthLimits,
         superseded: rendered.cancelled || resourceConflict || !current(),
       );
     } finally {
@@ -5146,7 +5148,9 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
       }),
     );
     StreamSubscription<({ModelDelta delta, String? text})>? subscription;
-    final requestCancellation = _gameplayRequestCancellation(this, turn.gameplayAdmission, turn.cancellation);
+    final requestCancellation = _ModelRequestCancellation(
+      _gameplayRequestCancellation(this, turn.gameplayAdmission, turn.cancellation),
+    );
     final requestContext = request == null && turn.spreset == null
         ? null
         : ModelRequestContext(
@@ -5320,6 +5324,9 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
       );
       _adoptPromptWindow(turn);
       await completed.future;
+    } catch (_) {
+      requestCancellation.cancel();
+      rethrow;
     } finally {
       requestContext?.closeObservations();
       turn.flushTimer?.cancel();
@@ -6027,6 +6034,26 @@ class _NativeGlobals extends MapBase<String, Object?> {
     } else {
       values.remove(write.key);
     }
+  }
+}
+
+// Aborting a failed response must not mark its whole turn as stopped.
+final class _ModelRequestCancellation extends ModelCancellation {
+  _ModelRequestCancellation(this.parent);
+
+  final ModelCancellation parent;
+  late final Future<void> _whenCancelled = Future.any([parent.whenCancelled, super.whenCancelled]);
+
+  @override
+  bool get isCancelled => parent.isCancelled || super.isCancelled;
+
+  @override
+  Future<void> get whenCancelled => _whenCancelled;
+
+  @override
+  void check() {
+    super.check();
+    parent.check();
   }
 }
 

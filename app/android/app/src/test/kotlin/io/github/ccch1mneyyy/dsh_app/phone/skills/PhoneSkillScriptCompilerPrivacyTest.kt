@@ -70,19 +70,18 @@ class PhoneSkillScriptCompilerPrivacyTest {
             compile(typed("alice@example.test", expect = PlanCondition.TextEquals(input, "ALICE@EXAMPLE.TEST"))))
     }
 
-    @Test fun caseVariantLiteralAttributesAreRemovedIncludingWithin() {
+    @Test fun removingCaseVariantAttributesCannotLeaveARoleOnlyActionScope() {
         val echoed = "ALICE@EXAMPLE.TEST"
         val target = input.copy(text = echoed, desc = "Account $echoed", viewId = "example:id/$echoed",
             within = PlanSelector.Literal(text = "Scope $echoed", role = "list"))
-        val script = ready(typed("alice@example.test", target))
-        assertFalse(Json.write(script.toMap()).contains(echoed))
-        assertEquals(mapOf("role" to "input", "in" to mapOf("role" to "list")), script.steps.single()["on"])
+        assertEquals(PhoneSkillScriptCompiler.Result.Rejected(PhoneSkillScriptCompiler.Reason.EMPTY_SELECTOR),
+            compile(typed("alice@example.test", target)))
     }
 
     @Test fun caseVariantParameterLabelUsesAGenericName() {
         val echoed = "ALICE@EXAMPLE.TEST"
         val script = ready(typed("alice@example.test", label = "Account $echoed"))
-        assertEquals(listOf(PhoneSkillScript.Parameter("input_1", "input_1")), script.parameters)
+        assertEquals(listOf(PhoneSkillScript.Parameter("input_1", "")), script.parameters)
         assertFalse(Json.write(script.toMap()).contains(echoed))
     }
 
@@ -92,11 +91,8 @@ class PhoneSkillScriptCompilerPrivacyTest {
             button("Results for $value", 300, 33))
         val original = target(screen, 33)
         assertEquals(1, original.resolved.index)
-        val compiled = compiledTap(value, original.resolved)
-        val replay = PhoneSelector.resolve(compiled, screen)
-        assertTrue("A reduced selector must stop as ambiguous, not select ${(replay as? SelectorResolution.Found)?.element?.ref}",
-            replay is SelectorResolution.Ambiguous)
-        assertNull(compiled.index)
+        assertEquals(PhoneSkillScriptCompiler.Result.Rejected(PhoneSkillScriptCompiler.Reason.EMPTY_SELECTOR),
+            compile(followedByTap(value, original.resolved)))
     }
 
     @Test fun removingAPrivateScopeCannotRetargetItsIndexOrTheOuterIndex() {
