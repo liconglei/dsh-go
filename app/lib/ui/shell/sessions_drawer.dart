@@ -639,6 +639,9 @@ class _SessionList extends ConsumerWidget {
   ) async {
     final title = sessionTitle(s);
     final messenger = ScaffoldMessenger.maybeOf(context);
+    // The pin/unpin branch below targets a folder's whole group; read
+    // the organization here (upstream added pinTargets without this read).
+    final organization = ref.read(drawerOrganizationProvider);
     switch (action) {
       case 'pin' || 'unpin':
         try {
