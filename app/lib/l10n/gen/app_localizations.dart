@@ -37728,6 +37728,48 @@ abstract class L10n {
   /// **'不经过第三方服务器'**
   String get remoteSshDirect;
 
+  /// No description provided for @remoteDirectHttpHosts.
+  ///
+  /// In zh, this message translates to:
+  /// **'直连主机'**
+  String get remoteDirectHttpHosts;
+
+  /// No description provided for @remoteAddDirectHttpHost.
+  ///
+  /// In zh, this message translates to:
+  /// **'添加直连主机'**
+  String get remoteAddDirectHttpHost;
+
+  /// No description provided for @remoteDirectHttpIntro.
+  ///
+  /// In zh, this message translates to:
+  /// **'通过官方令牌或配对码直连 HTTP(S) 主机，不经中继'**
+  String get remoteDirectHttpIntro;
+
+  /// No description provided for @remoteDirectHttpUrl.
+  ///
+  /// In zh, this message translates to:
+  /// **'服务器地址'**
+  String get remoteDirectHttpUrl;
+
+  /// No description provided for @remoteDirectHttpToken.
+  ///
+  /// In zh, this message translates to:
+  /// **'登录令牌或链接'**
+  String get remoteDirectHttpToken;
+
+  /// No description provided for @remoteDirectHttpPair.
+  ///
+  /// In zh, this message translates to:
+  /// **'申请配对'**
+  String get remoteDirectHttpPair;
+
+  /// No description provided for @remoteDirectHttpPairHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'申请后，在另一台已登录设备的「设置 → 远程连接」核对配对码并批准'**
+  String get remoteDirectHttpPairHint;
+
   /// No description provided for @remoteOtherMethods.
   ///
   /// In zh, this message translates to:

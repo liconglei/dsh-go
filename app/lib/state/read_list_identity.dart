@@ -218,6 +218,14 @@ final readListIdentityProvider = Provider<ReadListIdentity?>((ref) {
       if ((connection?.workingDirectory?.length ?? 0) > 4096) return null;
       final resolved = ref.watch(_resolvedDirectoriesProvider).observe(config.digest, connection);
       return ReadListIdentity.of([config.digest, resolved]);
+    case HostKind.http:
+      final hosts = ref.watch(hostsProvider);
+      final host = hosts.httpById(selected.id);
+      if (!hosts.loaded || host == null) return null;
+      if (host.id.length > 256 || host.url.length > 8192) return null;
+      final config = ReadListIdentity.of(['http', host.id, host.url, epoch]);
+      final resolved = ref.watch(_resolvedDirectoriesProvider).observe(config.digest, connection);
+      return ReadListIdentity.of([config.digest, resolved]);
     case HostKind.relay:
       final account = ref.watch(relayAccountProvider);
       if (account.isLoading || account.hasError) return null;

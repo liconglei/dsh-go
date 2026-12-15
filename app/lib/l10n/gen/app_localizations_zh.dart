@@ -20520,6 +20520,27 @@ class L10nZh extends L10n {
   String get remoteSshDirect => '不经过第三方服务器';
 
   @override
+  String get remoteDirectHttpHosts => '直连主机';
+
+  @override
+  String get remoteAddDirectHttpHost => '添加直连主机';
+
+  @override
+  String get remoteDirectHttpIntro => '通过官方令牌或配对码直连 HTTP(S) 主机，不经中继';
+
+  @override
+  String get remoteDirectHttpUrl => '服务器地址';
+
+  @override
+  String get remoteDirectHttpToken => '登录令牌或链接';
+
+  @override
+  String get remoteDirectHttpPair => '申请配对';
+
+  @override
+  String get remoteDirectHttpPairHint => '申请后，在另一台已登录设备的「设置 → 远程连接」核对配对码并批准';
+
+  @override
   String get remoteOtherMethods => '其他方式';
 
   @override

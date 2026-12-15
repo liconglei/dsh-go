@@ -44,6 +44,7 @@ bool islandHostAllowed(
 }) => switch (kind) {
   HostKind.relay => false,
   HostKind.ssh => true,
+  HostKind.http => true,
   HostKind.local => override || (reported == true && probed == RouteGuard.present),
 };
 
@@ -142,6 +143,11 @@ final islandHostUrlProvider = Provider.autoDispose.family<Uri?, HostRef>((ref, h
       final token = link is SshHostLink ? link.endpoint?.token : null;
       if (port == null || token == null) return null;
       return islandLaunchUri('http://127.0.0.1:$port', token);
+    case HostKind.http:
+      // Direct-HTTP host: the island loads the Host's own URL.
+      final url = ref.watch(hostsProvider.select((s) => s.httpById(host.id)?.url));
+      final parsed = url == null ? null : Uri.tryParse(url);
+      return parsed != null && parsed.hasAuthority ? parsed : null;
     case HostKind.relay:
       return null;
   }

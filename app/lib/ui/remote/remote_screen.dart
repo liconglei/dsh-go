@@ -23,6 +23,7 @@ import '../shell/page_frame.dart';
 import '../theme/app_icons.dart';
 import '../theme/theme.dart';
 import '../web/web_view_page.dart';
+import 'direct_http_form.dart';
 import 'devices_page.dart';
 import 'host_key_dialog.dart';
 import 'host_status.dart';
@@ -138,6 +139,7 @@ class _RemoteScreenState extends ConsumerState<RemoteScreen> {
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     final ssh = ref.watch(hostsProvider.select((s) => s.ssh));
+    final http = ref.watch(hostsProvider.select((s) => s.http));
     final readFailed = ref.watch(hostsProvider.select((s) => s.readError != null));
     final active = ref.watch(activeHostProvider);
     final (signedIn, refreshing) = ref.watch(
@@ -185,6 +187,26 @@ class _RemoteScreenState extends ConsumerState<RemoteScreen> {
               spot: Spots.addSshHost,
               subtitle: ssh.isEmpty ? l10n.remoteSshDirect : null,
               onTap: () => unawaited(_addSsh()),
+            ),
+          ],
+        ),
+        SettingsSection(
+          title: l10n.remoteDirectHttpHosts,
+          footer: Text(l10n.remoteDirectHttpIntro),
+          children: [
+            for (final h in http)
+              SettingsTile(
+                key: ValueKey('direct-http-${h.id}'),
+                icon: hostKindIcon(HostKind.http),
+                title: h.name,
+                subtitle: h.url,
+                onTap: () => unawaited(_use(HostRef.http(h.id))),
+              ),
+            SettingsTile(
+              icon: AppIcons.add,
+              tinted: false,
+              title: l10n.remoteAddDirectHttpHost,
+              onTap: () => push(const DirectHttpFormPage()),
             ),
           ],
         ),

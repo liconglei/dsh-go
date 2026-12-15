@@ -21564,6 +21564,28 @@ class L10nEn extends L10n {
   String get remoteSshDirect => 'No third-party server';
 
   @override
+  String get remoteDirectHttpHosts => 'Direct hosts';
+
+  @override
+  String get remoteAddDirectHttpHost => 'Add direct host';
+
+  @override
+  String get remoteDirectHttpIntro => 'Reach an HTTP(S) host with the official token or pairing code, no relay';
+
+  @override
+  String get remoteDirectHttpUrl => 'Server URL';
+
+  @override
+  String get remoteDirectHttpToken => 'Login token or link';
+
+  @override
+  String get remoteDirectHttpPair => 'Request pairing';
+
+  @override
+  String get remoteDirectHttpPairHint =>
+      'After requesting, confirm the pairing code and approve on another signed-in device';
+
+  @override
   String get remoteOtherMethods => 'Other methods';
 
   @override
