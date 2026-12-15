@@ -2,7 +2,7 @@
 // syncMesToSwipe, syncSwipeToMes, saveChat; public/scripts/bookmarks.js
 // createBranch/createNewBookmark, SillyTavern 1.19.0 (AGPL-3.0), commit
 // 7e8663cd9c184a550b37238218bdd32c6efc68e9. Message variables[] are mapped
-// from this project's roleplay-compat.md §7; no JS-Slash-Runner source is used.
+// from docs/design/roleplay.md; no JS-Slash-Runner source is used.
 import 'dart:convert';
 import 'dart:isolate';
 import 'dart:math';
@@ -1127,11 +1127,14 @@ final class _ImportTree {
     for (var index = 0; index < file.lines.length; index++) {
       final line = file.lines[index];
       final candidates = siblings.putIfAbsent(parent, () => []);
+      // Only earlier source rows can supply reusable swipe occurrences.
+      final priorCount = candidates.length;
       final used = <String>{};
       final family = <_ImportNode>[];
       for (final variant in line.variants) {
         _ImportNode? node;
-        for (final candidate in candidates) {
+        for (var i = 0; i < priorCount; i++) {
+          final candidate = candidates[i];
           if (!used.contains(candidate.id) && _compatible(candidate, variant)) {
             node = candidate;
             break;
@@ -1144,6 +1147,7 @@ final class _ImportTree {
           choices[node.id] = null;
           candidates.add(node);
         } else {
+          used.add(node.id);
           for (final entry in variant.state.entries) {
             if (entry.key != _sourceKey) {
               node.state.putIfAbsent(entry.key, () => entry.value);
@@ -1151,7 +1155,6 @@ final class _ImportTree {
           }
           _mergeNavigation(node.extra, variant.extra);
         }
-        used.add(node.id);
         family.add(node);
         final token = variant.token;
         if (token != null) {

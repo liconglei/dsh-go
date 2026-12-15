@@ -2,6 +2,7 @@
 
 import 'package:flutter/material.dart';
 
+import '../../../feel/feel.dart';
 import '../../../l10n/l10n.dart';
 import '../../../state/session_attention_state.dart';
 import '../../common/pressable.dart';
@@ -101,6 +102,9 @@ class _SessionTileState extends State<SessionTile> {
       if (widget.pinned) l10n.shellPinned,
     ].join(l10n.shellSemanticsSeparator);
     // Hover fill reads as actionable on desktop; touch never emits hover.
+    // Touch and screen reader alike. Felt here: InkWell's own feedback is off for the long press.
+    final tap = feelTap(widget.onTap);
+    final press = feelPress(widget.onLongPress);
     return MouseRegion(
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
@@ -109,8 +113,8 @@ class _SessionTileState extends State<SessionTile> {
         checked: widget.selecting ? widget.selected : null,
         label: label,
         button: true,
-        onTap: widget.onTap,
-        onLongPress: widget.onLongPress,
+        onTap: tap,
+        onLongPress: press,
         excludeSemantics: true,
         child: Pressable(
           scale: 0.985,
@@ -118,8 +122,10 @@ class _SessionTileState extends State<SessionTile> {
           child: Material(
             type: MaterialType.transparency,
             child: InkWell(
-              onTap: widget.onTap,
-              onLongPress: widget.onLongPress,
+              onTap: tap,
+              onLongPress: press,
+              // The long press is felt above; InkWell's own would buzz a second time.
+              enableFeedback: press == null,
               onSecondaryTapDown: widget.onSecondaryTap == null
                   ? null
                   : (details) => widget.onSecondaryTap!(details.globalPosition),
