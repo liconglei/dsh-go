@@ -10,7 +10,7 @@ name: Build Windows
 on:
   workflow_dispatch:
   push:
-    branches: [windows-remote-client]
+    branches: [main]
     paths:
       - '.github/workflows/build-windows.yml'
       - 'app/**'
