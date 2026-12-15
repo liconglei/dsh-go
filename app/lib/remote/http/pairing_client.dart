@@ -25,6 +25,10 @@ class PairingSession {
 
 enum PairingStatus { pending, completed, denied, expired, cancelled, unavailable }
 
+/// Client version reported in the pairing User-Agent so the Host can place the
+/// device in its directory instead of labelling it unknown.
+const _appVersion = '1.7.0';
+
 class PairingClient {
   PairingClient(this.baseUrl);
 
@@ -33,15 +37,15 @@ class PairingClient {
   /// Creates a pairing request and returns the session (with display code).
   Future<PairingSession> request() async {
     final cred = _newCredential();
-    final body = await _post('request', cred);
+    final body = await _post('request', {'id': cred.id, 'secret': cred.secret});
     final code = body['code'];
     if (code is! String || !RegExp(r'^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$').hasMatch(code)) {
       throw StateError('pairing: bad code from server');
     }
     final pollMs = body['pollIntervalMs'];
     return PairingSession(
-      id: cred.$1,
-      secret: cred.$2,
+      id: cred.id,
+      secret: cred.secret,
       code: code,
       pollInterval: Duration(milliseconds: pollMs is int ? pollMs : 2000),
     );
@@ -49,7 +53,7 @@ class PairingClient {
 
   /// Polls the pairing status; returns the session cookie (Set-Cookie) when completed.
   Future<({PairingStatus status, String? cookie})> poll(String id, String secret) async {
-    final result = await _postFull('status', (id: id, secret: secret));
+    final result = await _postFull('status', {'id': id, 'secret': secret});
     final body = result.body;
     final status = body['status'];
     return switch (status) {
@@ -64,7 +68,7 @@ class PairingClient {
 
   Future<void> cancel(String id, String secret) async {
     try {
-      await _post('cancel', (id: id, secret: secret));
+      await _post('cancel', {'id': id, 'secret': secret});
     } catch (_) {}
   }
 
@@ -76,6 +80,9 @@ class PairingClient {
     try {
       final req = await client.postUrl(uri);
       req.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
+      // The server infers the device directory entry (model/kind) from the
+      // request's browser identity; a bare Dart UA leaves it "未知设备".
+      req.headers.set(HttpHeaders.userAgentHeader, 'DSH-Go/$_appVersion (Android)');
       req.write(jsonEncode(cred));
       final resp = await req.close();
       final text = await resp.transform(utf8.decoder).join();
@@ -89,7 +96,7 @@ class PairingClient {
   }
 
   /// Browser-style credential: a UUID id + a random base64url secret.
-  (String, String) _newCredential() {
+  ({String id, String secret}) _newCredential() {
     final rnd = Random.secure();
     final bytes = List<int>.generate(16, (_) => rnd.nextInt(256));
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
@@ -97,6 +104,6 @@ class PairingClient {
     String hex(int i, int n) => bytes.sublist(i, i + n).map((b) => b.toRadixString(16).padLeft(2, '0')).join();
     final id = '${hex(0, 4)}-${hex(4, 2)}-${hex(6, 2)}-${hex(8, 2)}-${hex(10, 6)}';
     final secret = base64Url.encode(List<int>.generate(32, (_) => rnd.nextInt(256))).replaceAll('=', '');
-    return (id, secret);
+    return (id: id, secret: secret);
   }
 }

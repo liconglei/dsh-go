@@ -200,6 +200,11 @@ class _RemoteScreenState extends ConsumerState<RemoteScreen> {
                 icon: hostKindIcon(HostKind.http),
                 title: h.name,
                 subtitle: h.url,
+                trailing: _EdgeIconButton(
+                  icon: const Icon(AppIcons.configure, size: 20),
+                  tooltip: l10n.commonEdit,
+                  onPressed: () => push(DirectHttpFormPage(existing: h)),
+                ),
                 onTap: () => unawaited(_use(HostRef.http(h.id))),
               ),
             SettingsTile(
