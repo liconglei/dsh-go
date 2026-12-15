@@ -221,7 +221,7 @@ class _WebHomeState extends ConsumerState<WebHome> {
         leading: _handle,
         root: true,
         link: _link,
-        onSession: _onSession,
+        onSession: onSession,
         basicAuth: httpBasicAuthFor(ref, hostId),
       ),
       NoDshWeb(:final reason) => _NoWeb(reason: reason, handle: _handle),
