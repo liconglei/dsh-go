@@ -253,6 +253,7 @@
   "remoteSshRequirements": "Host needs SSH enabled and DSH installed",
   "remoteAddSshHost": "Add SSH host",
   "remoteSshDirect": "No third-party server",
+  "remoteOtherMethods": "Other methods",
   "remoteWebConsole": "Web remote console",
   "remoteWebConsoleProvider": "dsh.r2049.cn · Third-party page",
   "remoteActiveHost": "Using “{name}”",
