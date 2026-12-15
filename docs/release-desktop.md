@@ -1,32 +1,31 @@
-## DSH Go 1.7.0 · Windows / Android 验证构建
+# DSH Go 1.9.2 · Windows / Android 验证构建
 
-基于上游 v1.7.0 的分支构建产物，供切机验证使用。
+基于上游 v1.9.x 的分支构建产物，供切机验证使用。
 
-### 下载
+## 本次变更
+
+- **移除 HTTP Basic 认证**：旧的 fork 自有 HTTP(S)+Basic 认证主机路径已删除，不再使用用户名/密码。
+- **官方远程接入**：并入上游 ds-harness-remote（账号登录、Noise IK 端到端加密、设备配对、Server Control dsh.r2049.cn）。远程主机页置顶「DSH Remote 账号」区。
+- **直连 HTTP(S) 主机**（官方认证，无中继）：
+  - **配对码**（默认）：填服务器地址 → 申请配对 → 呈现 8 位码 → 已登录设备批准 → 自动登录
+  - **Token**：粘贴 `https://server/?token=xxx` 链接
+  - 注意：launch token 绑定签发 host:port；反向代理后的服务器请用配对码。
+- **Windows 桌面保留**：main_desktop / WebView2 / 托盘 / 通知 完整保留。
+
+## 下载
 
 | 平台 | 文件 | 说明 |
 |---|---|---|
-| Windows x64 | `dsh-windows-x64.zip` | 解压后运行 `DSH Go.exe` |
-| Windows arm64 | `dsh-windows-arm64.zip` | 解压后运行 `DSH Go.exe` |
-| Android arm64 | `dsh-android-arm64.zip` | 解压取 `app-arm64-release.apk` 安装 |
+| Android | app-arm64-release.apk | release 签名 |
+| Windows x64 | dsh-windows-x64 | DSH Go.exe |
+| Windows ARM64 | dsh-windows-arm64 | DSH Go.exe |
 
-三个包均来自 GitHub Actions 成功构建，已通过 zip CRC 校验。
+## 迁移
 
-### 相对 v1.6.1 的变化
+- 旧 HTTP Basic 主机配置失效（已移除），重新添加（配对码 / token / DSH Remote 账号）。
+- 无数据迁移（主机配置重新添加）。
 
-**新功能**
-- **对话版本原地切换**：重新生成和编辑后重发的多个版本，可直接在原地切换查看。
-- **聊天引用**：在对话中引用选中的段落。
-- **语音通话后台保持（Android / iOS / 鸿蒙）**：语音通话切到后台或锁屏后继续。
-- **手机控制快速通道**： phone 任务走快速通道，可选开启；技能脚本支持编辑与查看回放脚本。
-- **独立 DSH Run 通道**：更新与渠道迁移到 chimneys.ai。
+## 已知限制
 
-**性能与修复**
-- **酒馆性能**：消息视图在稳定快照间复用、搜索只投影需要的字段、PNG 元数据直接写入、导入校验复用等 34 项优化。
-- **侧栏会话**：会话行按压手感统一；桌面端悬停高亮和右键菜单保留；分组置顶操作更稳。
-- **远程连接**：初次读取失败后保存的主机不再被当成空列表，显式入口会重试；SSH 主机删除失败会明确报告。
-- **认证**：token 被拒后恢复 ChatGPT 请求；OpenAI 订阅指令前置以便缓存。
-- **伙伴与草稿**：小屋记忆编辑保留关键词、重启后保留绑定房间的手机记忆；写会话前先恢复已保存草稿。
-- **Windows 专项**：最小化窗口后点通知能正确还原；切换主机/重连后释放不再使用的 WebView2 实例；文件对话框与 CDP 回调的生命周期加固；双显示器窗口位置不再被重置；发布流程按 tag 对应的提交取构建产物。
-
-本分支保留 HTTP Basic 认证主机支持，Windows 端仍为零内置引擎的远程客户端。
+- 设备名：原生 App 设备显示 kind 级名（"手机"），model 名需服务端支持。
+- 代理后服务器：token 登录 401（host:port 绑定），用配对码。
