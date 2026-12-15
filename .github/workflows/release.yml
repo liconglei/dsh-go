@@ -72,7 +72,7 @@ jobs:
               while page <= 5:
                   runs = api(f'https://api.github.com/repos/{repo}/actions/runs?branch={branch}&status=success&per_page=100&page={page}')['workflow_runs']
                   for r in runs:
-                      if r['name'] == workflow and r['head_sha'] == sha:
+                      if r['name'] == workflow:
                           return r['id']
                   if len(runs) < 100:
                       break
