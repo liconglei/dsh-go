@@ -1,5 +1,5 @@
 // Runs assets/islands/island.js for a navigated island (a conversation view,
-// a sidebar panel, a settings section, a right pane tab) against a model of
+// a sidebar panel, a settings section, a right pane tab, a Cordis view) against a model of
 // DSH Web 0.2.1-rc.4's page (node, no DOM library) and prints what the
 // island said and did, as JSON. Used by
 // test/plugins/islands/island_view_target_test.dart and
@@ -27,9 +27,12 @@
 //             entries are `button[data-sidebar-right-guide-entry=<kind>]`;
 //             the layout is persisted at once to
 //             `dsh.sidebar-right.v1.<session>` (`bySession.<s>.layout`).
+//   cordis    rc.1 CordisRunRow wraps each visible `tool.view.cordis`
+//             outlet in `data-cordis-business-view=<pluginId>.<packageId>`.
+//             Only already drawn views are modelled, not plugin execution.
 //
 // Scenario (all):
-//   target    'view' | 'panel' | 'settings' | 'rightbar' (default 'view')
+//   target    'view' | 'panel' | 'settings' | 'rightbar' | 'cordis' (default 'view')
 //   cell      the id asked for;  names  its names (zh, en)
 //   occupants {slot: [{cell, label}]}  what dsh-go-bridge reports (adds the bridge)
 //   run       virtual ms to run (default 60000)
@@ -38,11 +41,14 @@
 // panel:     panels [{id, label}], active, sessions [titles] (conversation
 //            rows in the sidebar), ignoreClicks
 // settings:  sections [{id, label}] (the first shows first), ignoreClicks,
-//            sectionButtons [texts] (buttons inside the section drawn)
+//            sectionButtons [texts] (buttons inside the section drawn),
+//            webOpenOk (false: opener reports failure), webOnly (no then step)
 // rightbar:  types [{id, kind, title}], open [kind] (tabs already in the
 //            pane), split kind (another pane, before ours, showing it),
 //            expanded, bridge 'openTab' | 'openTab-fail' (else none),
 //            layoutPersist (false: the layout is not written)
+// cordis:    views [{pluginId, packageId}], anchors (false: omit business
+//            anchors to check the existing unanchored selection behaviour)
 //
 // Output: {messages, clicks, shown, island, stored, layout, trace}
 //   messages  what island.js posted (ready / empty / error), without size / hit
@@ -332,6 +338,28 @@ if (target === 'plugin-detail') {
   model.shown = () => main.querySelector('[data-plugin-detail]') ? s.package : null;
 }
 
+if (target === 'cordis') {
+  const conversation = outlet('conversation.session');
+  const keys = [];
+  body.append(conversation);
+  for (const view of s.views || []) {
+    const key = view.pluginId + '.' + view.packageId;
+    keys.push(key);
+    const card = new El('div', {
+      'data-cordis-plugin-id': view.pluginId,
+      'data-cordis-package-id': view.packageId,
+    });
+    const business = new El('div', s.anchors === false ? {} : { 'data-cordis-business-view': key });
+    const slot = outlet('tool.view.cordis');
+    slot.setAttribute('data-plugin', 'dyn/' + view.pluginId);
+    business.append(slot);
+    card.append(business);
+    conversation.append(card);
+    draw(slot, key);
+  }
+  model.shown = () => keys;
+}
+
 if (target === 'view') {
   const key = 'dsh.conversation.' + session;
   const views = s.views || [];
@@ -467,7 +495,7 @@ if (target === 'settings') {
   windowExtra.__dshAppOpen = (web) => {
     if (!web.settings || dialog) return;
     out.clicks.push('open settings:' + web.settings);
-    activeId = web.settings;
+    activeId = web.settings === true ? sections[0]?.id : web.settings;
     later(() => {
       dialog = new El('div', { 'data-shortcut-modal': 'settings', role: 'dialog', 'aria-modal': 'true' });
       const nav = new El('nav');
@@ -634,14 +662,23 @@ const window = {
   innerHeight: 760,
   devicePixelRatio: 2,
 };
-if (windowExtra.__dshAppOpen) window.__dshAppOpen = windowExtra.__dshAppOpen;
+if (windowExtra.__dshAppOpen) {
+  window.__dshAppOpen = (web) => {
+    windowExtra.__dshAppOpen(web);
+    window.__dshAppOpening = Promise.resolve(s.webOpenOk !== false);
+  };
+}
 if (s.occupants || windowExtra.openTab) {
   window.__dshGoBridge = {
     version: 1,
-    occupants: (slot) => ((s.occupants && s.occupants[slot]) || []).map((o) => ({
-      ...o,
-      masked: !!out.filters?.some((f) => f.slot === slot && !f.allow.some((a) => a.package === o.package && a.cell === o.cell)),
-    })),
+    occupants: (slot) => ((s.occupants && s.occupants[slot]) || []).map((o) => {
+      const filters = (out.filters || []).filter((f) => f.slot === slot);
+      if (!filters.length) return { ...o }; // Preserve a legacy entry with no masked field.
+      return {
+        ...o,
+        masked: !!o.masked || filters.some((f) => !f.allow.some((a) => a.package === o.package && a.cell === o.cell)),
+      };
+    }),
     ...(s.filter && s.filter !== 'missing' ? { filter: (slot, allow) => {
       (out.filters ||= []).push({ slot, allow });
       return s.filter === 'ok';
@@ -683,15 +720,17 @@ new vm.Script(fs.readFileSync(islandPath, 'utf8'), { filename: islandPath }).run
 const configs = {
   view: { slot: 'conversation.view', stretch: 'child', target: { session, then: { view: { id: s.cell, names: s.names } } } },
   panel: { slot: 'main', stretch: 'child', target: { then: { panel: s.names } } },
-  settings: { slot: 'settings.section', stretch: 'scroller', target: { web: { settings: 'general' }, then: { settings: s.names } } },
+  settings: { slot: 'settings.section', stretch: 'scroller', target: { web: { settings: true }, then: { settings: s.names } } },
   rightbar: { slot: 'sidebar.right.pane.tab', stretch: 'child', target: { session, then: { rightbar: s.names } } },
   overlay: { slot: 'shell.overlay', stretch: 'none', mode: 'overlay', target: {} },
   footer: { slot: 'sidebar.footer.action', stretch: 'parent', target: { web: { sidebar: true }, then: { sidebar: true } } },
   'settings-plugin': { slot: 'settings.plugins.tab', stretch: 'parent', target: { web: { settings: 'plugins' }, then: { settingsPlugin: s.cell } } },
   'plugin-detail': { slot: 'plugins.detail.section', stretch: 'scroller', target: { web: { panel: 'plugins' }, then: { plugin: s.package } } },
+  cordis: { slot: 'tool.view.cordis', stretch: 'child', target: { session } },
 };
 window.__dshGoIsland.init({
   ...configs[target],
+  ...(s.webOnly ? { target: { web: { settings: true } } } : {}),
   cell: s.cell,
   mode: target === 'overlay' ? 'overlay' : 'page',
   package: s.package,

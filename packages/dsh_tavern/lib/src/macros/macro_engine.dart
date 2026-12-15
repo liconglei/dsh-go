@@ -5,9 +5,12 @@
 import 'dart:convert';
 import 'dart:math' as math;
 
+import 'package:yaml_edit/yaml_edit.dart';
+
 import '../js_string.dart';
 
 part 'legacy_macro_engine.dart';
+part 'message_variable_macros.dart';
 part 'script_macro_adapter.dart';
 
 /// A message on the active chat path. Message ids are indices in this path.
@@ -68,6 +71,8 @@ class MacroContext {
   MacroContext({
     Map<String, Object?>? localVariables,
     Map<String, Object?>? globalVariables,
+    this.messageVariables,
+    this.messageVariablesExists = false,
     this.userName = '',
     String? charName,
     String? group,
@@ -122,6 +127,13 @@ class MacroContext {
 
   final Map<String, Object?> localVariables;
   final Map<String, Object?> globalVariables;
+
+  /// The message-variable carrier captured by the caller for this expansion.
+  /// Presence is separate from null. A missing or non-object carrier leaves
+  /// message-variable macros unresolved; an existing nested null is a value.
+  /// The reader never queries storage or mutates this caller-owned snapshot.
+  final Object? messageVariables;
+  final bool messageVariablesExists;
   final String userName;
   final String charName;
   final String group;
@@ -322,6 +334,8 @@ _Spec? _spec(String name) {
     case 'hasextension':
     case 'getvar':
     case 'getglobalvar':
+    case 'get_message_variable':
+    case 'format_message_variable':
     case 'incvar':
     case 'incglobalvar':
     case 'decvar':
@@ -428,16 +442,15 @@ class _Parser {
 
   _Document parse({bool scopes = true}) {
     final calls = <_Call>[];
+    final len = text.length;
     var i = 0;
-    while (i + 1 < text.length) {
-      if (!text.startsWith('{{', i)) {
-        i++;
-        continue;
-      }
+    while (i + 1 < len) {
+      final open = text.indexOf('{{', i);
+      if (open < 0) break;
       // Chevrotain treats surplus opening braces as ordinary text.
-      if (text.startsWith('{{{', i)) {
+      i = open;
+      while (i + 2 < len && text.codeUnitAt(i + 2) == 0x7b) {
         i++;
-        continue;
       }
       final end = _macroEnd(i);
       if (end == null) {
@@ -452,12 +465,15 @@ class _Parser {
   }
 
   int? _macroEnd(int start) {
+    final len = text.length;
     var depth = 1;
-    for (var i = start + 2; i + 1 < text.length;) {
-      if (text.startsWith('{{', i)) {
+    var i = start + 2;
+    while (i + 1 < len) {
+      final c = text.codeUnitAt(i);
+      if (c == 0x7b && text.codeUnitAt(i + 1) == 0x7b) {
         depth++;
         i += 2;
-      } else if (text.startsWith('}}', i)) {
+      } else if (c == 0x7d && text.codeUnitAt(i + 1) == 0x7d) {
         depth--;
         i += 2;
         if (depth == 0) return i;
@@ -667,12 +683,14 @@ class _Evaluation {
     this.inheritOriginal = true,
     this.postProcess,
     this.scriptResolver,
-  }) : contentHash = MacroEngine.stringHash(original),
+  }) : _original = original,
        replaceCharacterCard = replaceCharacterCard ?? context.replaceCharacterCard,
        overrides = {for (final entry in overrides.entries) entry.key.toLowerCase(): entry.value};
 
   final MacroContext context;
-  final int contentHash;
+  final String _original;
+  // Pick seeds use the raw input, even after earlier passes change the text.
+  late final int contentHash = MacroEngine.stringHash(_original);
   final Map<String, String> overrides;
   final bool replaceCharacterCard;
   final String? characterOverride;
@@ -684,23 +702,33 @@ class _Evaluation {
   bool _originalUsed = false;
 
   String _prepareText(String text) {
-    text = text.replaceAllMapped(_macroTimeUtcAlias, (match) => '{{time::${match[1]}}}');
-    const oldNames = {
-      'user': 'user',
-      'bot': 'char',
-      'char': 'char',
-      'group': 'group',
-      'charifnotgroup': 'charIfNotGroup',
-    };
-    return text.replaceAllMapped(_macroAngleNames, (match) => '{{${oldNames[match[1]!.toLowerCase()]}}}');
+    if (text.contains('{{')) {
+      text = text.replaceAllMapped(_macroTimeUtcAlias, (match) => '{{time::${match[1]}}}');
+    }
+    if (text.contains('<')) {
+      const oldNames = {
+        'user': 'user',
+        'bot': 'char',
+        'char': 'char',
+        'group': 'group',
+        'charifnotgroup': 'charIfNotGroup',
+      };
+      text = text.replaceAllMapped(_macroAngleNames, (match) => '{{${oldNames[match[1]!.toLowerCase()]}}}');
+    }
+    return text;
   }
 
-  String _finishText(String text) =>
-      text.replaceAllMapped(_macroEscapedBraces, (m) => m[1]!).replaceAll(_macroTrim, '').replaceAll(_elseMarker, '');
+  String _finishText(String text) {
+    if (text.contains(r'\')) text = text.replaceAllMapped(_macroEscapedBraces, (m) => m[1]!);
+    if (text.contains('{{')) text = text.replaceAll(_macroTrim, '');
+    if (text.contains(_elseMarker)) text = text.replaceAll(_elseMarker, '');
+    return text;
+  }
 
   String evaluate(String text, {int offset = 0, bool processors = true, bool scopes = true}) {
     if (processors) text = _prepareText(text);
     final document = _Parser(text).parse(scopes: scopes);
+    if (document.calls.isEmpty) return processors ? _finishText(text) : text;
     final output = StringBuffer();
     var cursor = 0;
     for (final call in document.calls) {
@@ -1016,6 +1044,10 @@ class _Evaluation {
         return _elseMarker;
       case 'input':
         return context.input;
+      case 'get_message_variable':
+        return _messageVariableMacro(context, args[0]);
+      case 'format_message_variable':
+        return _messageVariableMacro(context, args[0], format: true);
       case 'maxprompt':
         return '${context.maxPrompt}';
       case 'maxcontext':

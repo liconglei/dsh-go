@@ -24,7 +24,8 @@ import 'rpc_envelope.dart';
 /// crosses the isolate boundary; each branch constructs the existing DTOs.
 enum BackgroundListKind {
   sessions('session/list'),
-  models('session/modelCatalog'),
+  models('models/catalog'),
+  legacyModels('session/modelCatalog'),
   providers('llm/listProviders'),
   configurableProviders('llm/listConfigurableProviders'),
   providerSettings('settings/describe'),
@@ -101,7 +102,9 @@ const _maxPending = 8;
 // start (proot, ~5 s a read) two slots take well over ten seconds to reach
 // the last of a full queue.
 const _stageTimeout = Duration(seconds: 10);
-const _maxBodyBytes = 8 * 1024 * 1024;
+// A long-used host's list (hundreds of sessions with their context headers)
+// passes 10 MiB; this only stops a runaway response.
+const _maxBodyBytes = 64 * 1024 * 1024;
 const _maxRows = 100000;
 const _maxNodes = 500000;
 const _maxDepth = 64;
@@ -425,7 +428,7 @@ Future<void> _sessionReadWorker(_WorkerInput input) async {
     final bytes = BytesBuilder(copy: false);
     await for (final chunk in response) {
       if (bytes.length + chunk.length > _maxBodyBytes) {
-        throw DshProtocolException('$endpoint: response exceeds 8388608 bytes');
+        throw DshProtocolException('$endpoint: response exceeds $_maxBodyBytes bytes');
       }
       bytes.add(chunk);
     }
@@ -453,7 +456,7 @@ Future<void> _sessionReadWorker(_WorkerInput input) async {
       }
       decoded = decodeBinaryResponse(data, boundary);
     } else {
-      decoded = asMap(tryDecodeJson(utf8.decode(data, allowMalformed: true)));
+      decoded = asMap(_parseUtf8Json(data));
     }
     _checkStructure(decoded, endpoint);
     final result = readRpcEnvelope(decoded, request.rpcId, endpoint);
@@ -479,6 +482,16 @@ Future<void> _sessionReadWorker(_WorkerInput input) async {
     http.close(force: true);
   }
   Isolate.exit(input.reply, outcome);
+}
+
+final _utf8Json = const Utf8Decoder(allowMalformed: true).fuse(json.decoder);
+
+Object? _parseUtf8Json(Uint8List bytes) {
+  try {
+    return _utf8Json.convert(bytes);
+  } on FormatException {
+    return null;
+  }
 }
 
 void _checkStructure(Object? root, String endpoint) {
@@ -516,6 +529,7 @@ Object? _readListValue(BackgroundListKind kind, Object? value) {
       rows(items.length);
       return items.map(SessionSummary.fromJson).toList(growable: false);
     case BackgroundListKind.models:
+    case BackgroundListKind.legacyModels:
       final groups = asListOrEmpty(map['groups']);
       rows(groups.length);
       var count = 0;

@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { makePack, fileIo, inflateActivity, activeInflaters, RUNTIME_ARCHIVE_ASSET } from './runtime-storage-fixture.mjs';
-import { native, MethodCall, nativeModuleLoads, nativeModuleControl, lifecycleControl } from './runtime-host-fixture.mjs';
+import { native, MethodCall, nativeModuleLoads, nativeModuleControl, lifecycleControl, backgroundPreferenceControl } from './runtime-host-fixture.mjs';
 import { prepareManagedSkillModules } from './managed-skill-loader.mjs';
 import { managedSkillIo } from './managed-skill-fixture.mjs';
 
@@ -140,6 +140,7 @@ export const lkgIo={...recoveryIo,async open(...args){try{return await recoveryI
 controllerText = controllerText.replace("import common from '@ohos.app.ability.common';", '')
   .replace("import hilog from '@ohos.hilog';", 'const hilog = { info() {}, warn() {} };')
   .replace("import UIAbility from '@ohos.app.ability.UIAbility';", '')
+  .replace("import preferences from '@ohos.data.preferences';", `import { preferences } from '${hostFixtureUrl}';`)
   .replace("import util from '@ohos.util';", `import { util } from '${fixtureUrl}';`)
   .replace("import connection from '@ohos.net.connection';", `import { connection } from '${hostFixtureUrl}';`)
   .replace("from 'libdsh_host.so'", `from '${hostFixtureUrl}'`)
@@ -166,7 +167,7 @@ let transientText = (await fs.readFile(path.join(source, 'TransientTaskOwner.ets
   .replace("import common from '@ohos.app.ability.common';\n", '')
   // Long background has its own tests; this channel runs as a listing build would, without the permission.
   .replace("import { ContinuousTaskOwner } from './ContinuousTaskOwner';",
-    'class ContinuousTaskOwner { eligible() { return false; } request() { return false; } stop() {} active() { return false; } cleanupPending() { return false; } error() { return null; } }')
+    'class ContinuousTaskOwner { eligible() { return false; } request() { return false; } stop() {} active() { return false; } running() { return false; } cleanupPending() { return false; } error() { return null; } }')
   .replace("import { NativeHostModule } from './NativeHost';", '')
   .replace("import { HostLifecycleAck } from './RuntimeLifecycle';", '');
 await fs.writeFile(path.join(temp, 'TransientTaskOwner.mts'), transientText);
@@ -182,12 +183,13 @@ await fs.writeFile(path.join(temp, 'EntryAbility.mts'),
   `import { RuntimeController } from './RuntimeController.mts';\nimport { FlutterAbility } from '${hostFixtureUrl}';\n` +
   `const OhosKeyboardLog = class { attach() {} detach() {} setForeground() {} };\n` +
   `const VoicePlugin = { onForeground() {}, onBackground() {} };\n` +
-  `const SpeechPlugin = { onForeground() {}, onBackground() {} };\n` +
-  `const CompanionVoicePlugin = { onForeground() {}, onBackground() {} };\n` +
+  `const SpeechPlugin = { onForeground() {}, onBackground() {}, onDestroy() {} };\n` +
+  `const CompanionVoicePlugin = { onForeground() {}, onBackground() {}, onDestroy() {} };\n` +
   `const StreamingAsrPlugin = { onForeground() {}, onBackground() {} };\n` +
   `const MediaVideoPlugin = { onForeground() {}, onBackground() {}, onDestroy() {} };\n` +
   `const PictureShortcutPlugin = { onForeground() {}, onBackground() {} };\n` +
   `const AppLinksPlugin = { onForeground() {}, onBackground() {} };\n` +
+  `const RemoteBackgroundPlugin = class { onForeground() {} onBackground() {} stop() {} };\n` +
   `const PastePlugin = { onForeground() {}, onBackground() {} };\n` +
   `const NativeFilesPlugin = { onForeground() {}, onBackground() {} };\n` +
   `const NativeMediaPlugin = { onForeground() {}, onBackground() {} };\n` +
@@ -1497,6 +1499,37 @@ async function observeInstallFs(work, failSync) {
   finally { Object.assign(fileIo, original); }
 }
 
+test('startup retries the durability barrier for an already-created attachment HOME', async () => {
+  const c = await controllerCase('attachment-home-fsync-retry');
+  await c.controller.install(false);
+  const runtime = c.dir + '/runtime';
+  const rootfs = runtime + '/rootfs';
+  const home = rootfs + '/root';
+  const start = () => c.controller.start(null, false, null, false);
+  let denyRootfsSync = true;
+  let failures = 0;
+  await observeInstallFs(async events => {
+    await assert.rejects(start(), /injected directory fsync failure/);
+    assert((await fs.stat(home)).isDirectory(), 'mkdir succeeded before the failed parent sync');
+    assert.equal(native.starts.length, 0);
+    await assert.rejects(start(), /injected directory fsync failure/);
+    assert.equal(failures, 2, 'an existing HOME must not skip its parent sync');
+    assert.equal(native.starts.length, 0);
+    denyRootfsSync = false;
+    const retry = events.length;
+    await start();
+    assert.equal(native.starts.length, 1);
+    const synced = events.slice(retry).filter(e => e.directory).map(e => e.path);
+    for (const directory of [c.dir, runtime, rootfs, home]) {
+      assert(synced.includes(directory), `missing startup sync: ${directory}`);
+    }
+  }, e => {
+    if (!denyRootfsSync || !e.directory || e.path !== rootfs) return false;
+    failures++;
+    return true;
+  });
+});
+
 test('install install batches payload directory commit after every file data sync', async () => {
   const c = await makeCase('install-commit-order');
   await observeInstallFs(async events => {
@@ -2286,4 +2319,234 @@ test('1200 background polling: real ability callbacks restore fast foreground co
     current.onDestroy(); RuntimeController.shared = previous;
     native.state.phase = 'idle'; c.controller.collect(); t.mock.timers.reset();
   }
+});
+
+test('background protection channel defaults off, validates consent and never fakes system acceptance', async () => {
+  const c = await controllerCase('background-protection-contract');
+  const plugin = new RuntimePlugin();
+  const binding = { getApplicationContext: () => c.context, getBinaryMessenger: () => ({ setMessageHandler() {} }) };
+  plugin.onAttachedToEngine(binding);
+  const invoke = (method, args = {}) => new Promise(resolve => plugin.onMethodCall(
+    new MethodCall(method, new Map(Object.entries(args))), {
+      success: resolve, error(code) { resolve({ code }); }, notImplemented() { resolve({ missing: true }); },
+    }));
+  const loads = nativeModuleLoads;
+  try {
+    const initial = await invoke('backgroundProtection');
+    assert.equal(initial.get('supported'), true); assert.equal(initial.get('taskEnabled'), false);
+    assert.equal(initial.get('taskActive'), false); assert.equal(initial.get('permissionStatus'), 'eligibility_required');
+    for (const args of [{}, {taskEnabled: 'true'}, {taskEnabled: 1}]) {
+      assert.equal((await invoke('setBackgroundProtection', args)).code, 'ohos_background_arguments');
+    }
+    const enabled = await invoke('setBackgroundProtection', {taskEnabled: true});
+    assert.equal(enabled.get('taskEnabled'), true); assert.equal(enabled.get('taskActive'), false);
+    assert.equal(enabled.get('error'), 'ohos_background_eligibility_required');
+    assert.equal(await invoke('openBackgroundProtectionSettings'), false);
+    assert.equal(native.starts.length, 0);
+    plugin.onDetachedFromEngine(binding);
+    const reopened = await reopenCase(c);
+    plugin.onAttachedToEngine(binding);
+    assert.equal((await reopened.controller.backgroundProtection()).get('taskEnabled'), true);
+    const off = await invoke('setBackgroundProtection', {taskEnabled: false});
+    assert.equal(off.get('taskEnabled'), false); assert.equal(off.get('taskActive'), false);
+    assert.equal(nativeModuleLoads, loads); assert.equal(native.starts.length, 0);
+  } finally { plugin.onDetachedFromEngine(binding); }
+});
+
+test('background consent storage failure does not authorize and can be retried', async () => {
+  const c = await controllerCase('background-storage-retry');
+  try {
+    backgroundPreferenceControl.flushError = new Error('private preference details');
+    const failed = await c.controller.setBackgroundProtection(true);
+    assert.equal(failed.get('taskEnabled'), false); assert.equal(failed.get('taskActive'), false);
+    assert.equal(failed.get('error'), 'ohos_background_storage_failed');
+    assert.equal(failed.get('actionRequired'), 'retry_saving_preference');
+    assert.equal(JSON.stringify([...failed]).includes('private preference details'), false);
+    backgroundPreferenceControl.flushError = null;
+    assert.equal((await c.controller.setBackgroundProtection(true)).get('taskEnabled'), true);
+  } finally { backgroundPreferenceControl.flushError = null; }
+});
+
+test('a newer revocation wins over an in-flight preference enable and survives reopen', async () => {
+  const c = await controllerCase('background-toggle-race');
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let first = true; const applied = [];
+  const apply = c.controller.applyTaskEnabled.bind(c.controller);
+  c.controller.applyTaskEnabled = value => { applied.push(value); apply(value); };
+  backgroundPreferenceControl.beforeFlush = async () => {
+    if (first) { first = false; entered.resolve(); await release.promise; }
+  };
+  try {
+    const enabling = c.controller.setBackgroundProtection(true); await entered.promise;
+    const disabling = c.controller.setBackgroundProtection(false);
+    assert.equal(c.controller.taskEnabled, false); release.resolve();
+    const results = await Promise.all([enabling, disabling]);
+    assert(results.every(status => status.get('taskEnabled') === false));
+    assert.equal(applied.includes(true), false);
+    const reopened = await reopenCase(c);
+    assert.equal((await reopened.controller.backgroundProtection()).get('taskEnabled'), false);
+  } finally { release.resolve(); backgroundPreferenceControl.beforeFlush = null; }
+});
+
+test('migrateLegacyProfilePatch strips DSH 0.2.x z.never config keys losslessly', () => {
+  const before = [
+    '# keep comment',
+    '- id: sandbox-policy',
+    '  config:',
+    "    mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'",
+    '- id: plan-mode',
+    '  config:',
+    '    section: |',
+    '      - id: agent-loop',
+    '        config:',
+    '          agents: []',
+    '- id: agent-loop',
+    '  name: "@deepseek-ai/dsh-agent-loop"',
+    '  config:',
+    '    agents: []',
+    '    maxParallelToolCalls: 20',
+    '- id: tools',
+    '  config:',
+    '    mode: native',
+    '    maxParallelSubCalls: 4',
+    '- id: api-session-controller',
+    '  config: { nativeOpen: true, keep: 1 }',
+    '- insert:',
+    '    - id: agent-loop',
+    '      config:',
+    '        agents: []',
+    '',
+  ].join('\n');
+  const first = core.migrateLegacyProfilePatch(before);
+  assert.equal(first.changed, true);
+  assert.deepEqual(first.removed, [
+    'agent-loop.agents',
+    'tools.mode',
+    'tools.maxParallelSubCalls',
+    'api-session-controller.nativeOpen',
+  ]);
+  assert.match(first.text, /# keep comment/);
+  assert.match(first.text, /!!js process\.env\.DSH_PERMISSION_MODE/);
+  assert.match(first.text, /section: \|\n      - id: agent-loop\n        config:\n          agents: \[\]/);
+  assert.match(first.text, /- id: agent-loop\n  name: "@deepseek-ai\/dsh-agent-loop"\n  config:\n    maxParallelToolCalls: 20\n/);
+  assert.match(first.text, /- id: tools\n- id: api-session-controller\n  config: \{ keep: 1 \}\n/);
+  assert.match(first.text, /- insert:\n    - id: agent-loop\n      config:\n        agents: \[\]\n/);
+  // Idempotent on second run.
+  const second = core.migrateLegacyProfilePatch(first.text);
+  assert.equal(second.changed, false);
+  assert.equal(second.text, first.text);
+
+  // Indentless YAML sequence aligned with its key (`agents:\n- id: ...`) is also removed completely.
+  const indentless = [
+    '- id: agent-loop',
+    "  name: '@deepseek-ai/dsh-agent-loop'",
+    '  config:',
+    '    agents:',
+    '    - id: researcher',
+    '      model: deepseek-chat',
+    '    - id: helper',
+    '    maxParallelToolCalls: 20',
+    '',
+  ].join('\n');
+  const indentlessResult = core.migrateLegacyProfilePatch(indentless);
+  assert.equal(indentlessResult.changed, true);
+  assert.equal(indentlessResult.text, [
+    '- id: agent-loop',
+    "  name: '@deepseek-ai/dsh-agent-loop'",
+    '  config:',
+    '    maxParallelToolCalls: 20',
+    '',
+  ].join('\n'));
+
+  // JSON format is also handled.
+  const jsonInput = JSON.stringify([
+    { id: 'agent-loop', config: { agents: [], maxParallelToolCalls: 12 } },
+    { id: 'tools', config: { mode: 'native' } },
+  ]) + '\n';
+  const jsonResult = core.migrateLegacyProfilePatch(jsonInput);
+  assert.equal(jsonResult.changed, true);
+  assert.deepEqual(JSON.parse(jsonResult.text), [
+    { id: 'agent-loop', config: { maxParallelToolCalls: 12 } },
+    { id: 'tools' },
+  ]);
+});
+
+test('normal engine start migrates legacy agent-loop.agents before capturing LKG', async () => {
+  const c = await controllerCase('migrate-legacy-patch-on-start');
+  c.context.bundleCodeDir = path.join(c.dir, 'hap');
+  const nativeDir = path.join(c.context.bundleCodeDir, 'libs/arm64');
+  await fs.mkdir(nativeDir, { recursive: true });
+  await fs.writeFile(path.join(nativeDir, 'libnode.so'), 'fixture-node');
+  await fs.writeFile(path.join(nativeDir, 'libdsh_host.so'), 'fixture-host');
+  await c.controller.install();
+  const webDir = path.join(c.dir, 'runtime/rootfs/root/.dsh/profiles/web');
+  await fs.mkdir(webDir, { recursive: true });
+  await fs.writeFile(path.join(webDir, 'package.json'), JSON.stringify({
+    name: 'dsh-profile-web',
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'] } },
+  }));
+  await fs.writeFile(path.join(webDir, 'cordis.patch.yml'), [
+    '- id: agent-loop',
+    '  name: "@deepseek-ai/dsh-agent-loop"',
+    '  config:',
+    '    agents: []',
+    '    maxParallelToolCalls: 18',
+    '',
+  ].join('\n'));
+  await c.controller.start(null, false, 'normal', false);
+  const migrated = await fs.readFile(path.join(webDir, 'cordis.patch.yml'), 'utf8');
+  assert.equal(migrated, [
+    '- id: agent-loop',
+    '  name: "@deepseek-ai/dsh-agent-loop"',
+    '  config:',
+    '    maxParallelToolCalls: 18',
+    '',
+  ].join('\n'));
+  assert.equal(c.controller.bootProfile.profile.pair.patchText, migrated);
+  await c.controller.stop();
+  native.state.phase = 'exited';
+  native.state.exitCode = 0;
+  c.controller.collect();
+  await c.controller.recovery.pending;
+});
+
+test('thirdPartyPlugins and disableThirdPartyPlugins remove only non-core bundles while keeping dependencies', async () => {
+  const c = await controllerCase('disable-third-party-plugins');
+  await c.controller.install();
+  const webDir = path.join(c.dir, 'runtime/rootfs/root/.dsh/profiles/web');
+  await fs.mkdir(webDir, { recursive: true });
+  await fs.writeFile(path.join(webDir, 'package.json'), JSON.stringify({
+    name: 'dsh-profile-web',
+    dependencies: { dshmarket: '1.80.0', '@deepseek-ai/dsh-subagent-codex': '0.2.2-rc.1' },
+    dsh: {
+      profile: {
+        bundles: [
+          '@deepseek-ai/dsh-base',
+          '@deepseek-ai/dsh-web-app',
+          '@deepseek-ai/dsh-client-ui-exec-host',
+          'dshmarket',
+          '@deepseek-ai/dsh-subagent-codex',
+          'local-custom-plugin',
+        ],
+      },
+    },
+  }, null, 2));
+  assert.deepEqual(await c.controller.thirdPartyPlugins(), [
+    'dshmarket',
+    '@deepseek-ai/dsh-subagent-codex',
+    'local-custom-plugin',
+  ]);
+  assert.deepEqual(await c.controller.disableThirdPartyPlugins(), [
+    'dshmarket',
+    '@deepseek-ai/dsh-subagent-codex',
+    'local-custom-plugin',
+  ]);
+  assert.deepEqual(await c.controller.thirdPartyPlugins(), []);
+  const after = JSON.parse(await fs.readFile(path.join(webDir, 'package.json'), 'utf8'));
+  assert.deepEqual(after.dsh.profile.bundles, [
+    '@deepseek-ai/dsh-base',
+    '@deepseek-ai/dsh-web-app',
+    '@deepseek-ai/dsh-client-ui-exec-host',
+  ]);
+  assert.equal(after.dependencies.dshmarket, '1.80.0');
 });

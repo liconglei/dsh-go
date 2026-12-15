@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the gate runner with real children, including deceptive exit-zero skips."""
 import argparse
+import ast
 import importlib.util
 import json
 import os
@@ -92,6 +93,68 @@ class SourceInventoryContract(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'symlink'):
             gates.flutter_inputs(self.root)
 
+    def test_flutter_inputs_reads_the_pubspec_record_the_walk_would_give(self):
+        (self.root / 'app').mkdir()
+        pubspec = self.root / 'app/pubspec.yaml'
+        pubspec.write_text('name: fixture\n')
+        pubspec.chmod(0o640)
+        before = gates.flutter_inputs(self.root)
+        self.assertEqual(before['app/pubspec.yaml'], gates.source_files(self.root)['app/pubspec.yaml'])
+        self.assertEqual(before['app/pubspec.yaml']['mode'], 0o640)
+        pubspec.write_text('name: fixturE\n')  # Same length: SHA, not size, must detect it.
+        self.assertNotEqual(gates.flutter_inputs(self.root)['app/pubspec.yaml']['sha256'],
+                            before['app/pubspec.yaml']['sha256'])
+        pubspec.chmod(0o755)
+        after = gates.flutter_inputs(self.root)['app/pubspec.yaml']
+        self.assertEqual(after['mode'], 0o755)
+        self.assertNotEqual(after, before['app/pubspec.yaml'])
+
+    def test_flutter_inputs_hashes_no_unprotected_file(self):
+        (self.root / 'app').mkdir()
+        pubspec = self.root / 'app/pubspec.yaml'
+        pubspec.write_text('name: fixture\n')
+        unrelated = self.root / 'docs/notes.md'
+        unrelated.parent.mkdir()
+        unrelated.write_text('not a protected input')
+        real = gates.sha
+        seen = []
+
+        def recording(path):
+            seen.append(Path(path))
+            if Path(path) == unrelated:
+                raise AssertionError('flutter_inputs read an unprotected file')
+            return real(path)
+
+        with patch.object(gates, 'sha', recording):
+            gates.flutter_inputs(self.root)
+        self.assertEqual(seen, [pubspec])
+
+    def test_flutter_inputs_pubspec_links_missing_directory_and_symlinked_app(self):
+        app = self.root / 'app'
+        app.mkdir()
+        pubspec = app / 'pubspec.yaml'
+        target = self.base / 'external-pubspec.yaml'
+        target.write_text('external')
+        for link in (target, self.base / 'dangling.yaml', self.base):
+            with self.subTest(link=str(link)):
+                pubspec.symlink_to(link, target_is_directory=link.is_dir())
+                with self.assertRaisesRegex(ValueError, 'symlink'):
+                    gates.flutter_inputs(self.root)
+                pubspec.unlink()
+        self.assertNotIn('app/pubspec.yaml', gates.flutter_inputs(self.root))  # missing
+        pubspec.mkdir()
+        self.assertNotIn('app/pubspec.yaml', gates.flutter_inputs(self.root))  # a real directory
+        pubspec.rmdir()
+        outside = self.base / 'outside'
+        outside.mkdir()
+        (outside / 'pubspec.yaml').write_text('name: behind-the-link\n')
+        shutil.rmtree(app)
+        app.symlink_to(outside, target_is_directory=True)
+        # Neither the walk nor the direct read descends a symlinked app/: a pubspec
+        # behind the link must not be found (and so not refused either).
+        self.assertNotIn('app/pubspec.yaml', gates.flutter_inputs(self.root))
+        self.assertNotIn('app/pubspec.yaml', gates.source_files(self.root))
+
 
 class RunnerContract(unittest.TestCase):
     def setUp(self):
@@ -114,6 +177,55 @@ class RunnerContract(unittest.TestCase):
         config.write_text(json.dumps({'schema': 1, 'paths': {
             'node_root': str(node.parent.parent), 'cxx': shutil.which('c++')}}))
         self.g = gates.Gates(argparse.Namespace(out=root / 'out', config=config))
+
+    def test_client_hmr_gate_invokes_core_tests_and_tracks_support_input(self):
+        tests = ['runtime/tests/client-hmr-idle.test.mjs',
+                 'runtime/tests/client-hmr-closed-response.test.mjs']
+        helper = 'runtime/tests/support/client-hmr-fixture.mjs'
+        old_tests = ['runtime/tests/ohos/client-hmr-idle.test.mjs',
+                     'runtime/tests/ohos/client-hmr-disposal.test.mjs']
+        source = gates.REPOSITORY
+        for index, relative in enumerate(tests):
+            path = source / relative; path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("import test from 'node:test'; import assert from 'node:assert/strict'; "
+                            "import { value } from './support/client-hmr-fixture.mjs'; "
+                            f"test('gate wiring {index}', () => assert.equal(value, 1));\n")
+        path = source / helper; path.parent.mkdir(parents=True)
+        path.write_text('export const value = 1;\n')
+        for relative in old_tests:
+            path = source / relative; path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("throw new Error('obsolete SSE gate must not execute');\n")
+        coverage = json.loads((ROOT / 'tooling/ohos/gate-coverage.json').read_text())
+        (source / 'tooling/ohos/gate-coverage.json').write_text(json.dumps(coverage))
+        config = json.loads(self.g.args.config.read_text())
+        for key in ('prepared', 'typescript_prefix', 'android_pristine', 'esbuild_prefix'):
+            config['paths'][key] = str(source)
+        self.g.args.config.write_text(json.dumps(config))
+        runner = gates.Gates(argparse.Namespace(out=self.g.out.parent / 'hmr', config=self.g.args.config))
+        runner.results['android-targets'] = 'PASS'
+        # Execute the actual registered call without starting the unrelated full matrix.
+        tree = ast.parse((ROOT / 'tooling/ohos/run-gates.py').read_text())
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Attribute) and node.func.attr == 'node_tests'
+                 and node.args and isinstance(node.args[0], ast.BinOp)
+                 and isinstance(node.args[0].left, ast.Constant)
+                 and node.args[0].left.value == 'client-hmr-idle-']
+        self.assertEqual(len(calls), 1)
+        for mode in ('plain', 'jitless'):
+            eval(compile(ast.Expression(calls[0]), 'registered HMR gate', 'eval'),
+                 {'g': runner, 'rt': 'runtime/tests/ohos/', 'mode': mode})
+            row = runner.rows[-1]
+            self.assertEqual(row['status'], 'PASS')
+            self.assertEqual([arg for arg in row['argv'] if arg.endswith('.mjs')],
+                             [str(runner.source / relative) for relative in tests])
+            self.assertEqual(row['tests'], sorted(tests + [helper]))
+            self.assertEqual('--jitless' in row['argv'], mode == 'jitless')
+            self.assertEqual(row['environmentOverrides']['DSH_TEST_PREFIX'], str(runner.out / 'targets/ohos-prefix'))
+            self.assertIn('# tests 2', row['reportedTestTotals'])
+        self.assertEqual(runner.original[helper]['sha256'], gates.sha(runner.source / helper))
+        self.assertEqual(runner.finish(), 0)
+        (runner.source / helper).write_text('export const value = 2;\n')
+        self.assertNotEqual(runner.finish(), 0, 'support input changes must invalidate the frozen source receipt')
 
     def test_install_record_wire_rejects_absent_or_partial_producer(self):
         path = self.g.out / 'install-record-wire.json'

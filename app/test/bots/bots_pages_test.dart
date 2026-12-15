@@ -4,14 +4,15 @@
 // a member's work is stopped.
 
 import 'package:dsh_app/state/models_state.dart';
+import 'package:dsh_app/ui/bots/bot_chat_kit.dart' show BotReplyText;
 import 'package:dsh_app/ui/bots/bot_chat_page.dart';
 import 'package:dsh_app/ui/bots/bot_details_page.dart';
 import 'package:dsh_app/ui/bots/bots_page.dart';
-import 'package:dsh_app/ui/bots/drawer_row.dart';
 import 'package:dsh_app/ui/bots/new_bot_page.dart';
 import 'package:dsh_app/ui/bots/new_room_sheet.dart';
 import 'package:dsh_app/ui/bots/room_chat_page.dart';
 import 'package:dsh_app/ui/bots/room_details_page.dart';
+import 'package:dsh_app/ui/chat/dsh_ui/dsh_ui.dart';
 import 'package:dsh_app/ui/shell/page_frame.dart';
 import 'package:dsh_app/ui/theme/app_icons.dart';
 import 'package:dsh_client/dsh_client.dart';
@@ -91,6 +92,73 @@ void main() {
     await frames(tester, 3);
     expect(find.text('发送中'), findsNothing);
     expect(find.text('海报文案今晚给我'), findsOneWidget);
+  });
+
+  testWidgets('streaming updates the Bot reply without rebuilding the chat page', (tester) async {
+    final fake = await open(tester, const BotChatPage(botId: 'm1'));
+    void send(Map<String, Object?> data) =>
+        fake.emit('stream', {'botId': 'm1', 'sessionId': 'm1-c', 'attemptId': 'writing', ...data});
+    send({'phase': 'start'});
+    await frames(tester, 2);
+    var pageBuilds = 0;
+    final previous = debugOnRebuildDirtyWidget;
+    debugOnRebuildDirtyWidget = (element, builtOnce) {
+      previous?.call(element, builtOnce);
+      if (element.widget is BotChatPage) pageBuilds++;
+    };
+    addTearDown(() => debugOnRebuildDirtyWidget = previous);
+    var words = '';
+    for (final chunk in ['这', '是', '一段', '回复']) {
+      words += chunk;
+      send({'text': chunk});
+      await frames(tester, 2);
+      final reply = tester.widgetList<BotReplyText>(find.byType(BotReplyText)).singleWhere((row) => row.streaming);
+      expect(reply.text, words);
+    }
+    expect(pageBuilds, 0);
+    send({'phase': 'end'});
+    await frames(tester, 2);
+    expect(tester.widgetList<BotReplyText>(find.byType(BotReplyText)).where((row) => row.streaming), isEmpty);
+  });
+
+  // #1395: a card in a Bot's reply answers like one in a chat, and the answer reads as a tag.
+  const card = '''选一个：
+
+```dsh-ui
+{"type":"stack","title":"选一个方案","children":[
+ {"type":"options","id":"plan","options":[{"label":"方案 A"},{"label":"方案 B"}]}]}
+```''';
+
+  testWidgets('a card in a Bot reply answers through the Bot', (tester) async {
+    final fake = FakeDsBotTransport()
+      ..chatItems = [
+        {'id': 'v1', 'kind': 'bot', 'botId': 'b2', 'text': card, 'time': DateTime.now().millisecondsSinceEpoch},
+      ];
+    await open(tester, const BotChatPage(botId: 'b2'), transport: fake);
+    expect(find.byType(DshUiBlock), findsOneWidget);
+    await tester.tap(find.text('方案 B'));
+    await frames(tester);
+    expect(fake.calls.last.$1, 'send');
+    final sent = (fake.calls.last.$2 as Map)['text'] as String;
+    expect(parseDshUiReply(sent)?.chipLabel, contains('方案 B'));
+    expect(find.byType(DshUiReplyChip), findsOneWidget);
+    expect(find.textContaining('[dsh-ui reply]'), findsNothing);
+  });
+
+  testWidgets('an answer from elsewhere reads as a tag, and the card is done', (tester) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final fake = FakeDsBotTransport()
+      ..chatItems = [
+        {'id': 'v1', 'kind': 'bot', 'botId': 'b2', 'text': card, 'time': now - 2000},
+        {'kind': 'user', 'text': '[dsh-ui reply] 选一个方案\n选择：方案 B', 'time': now - 1000},
+      ];
+    await open(tester, const BotChatPage(botId: 'b2'), transport: fake);
+    expect(find.byType(DshUiReplyChip), findsOneWidget);
+    expect(find.textContaining('[dsh-ui reply]'), findsNothing);
+    final sends = fake.calls.where((c) => c.$1 == 'send').length;
+    await tester.tap(find.text('方案 A').first);
+    await frames(tester);
+    expect(fake.calls.where((c) => c.$1 == 'send').length, sends);
   });
 
   testWidgets('choosing a model without thinking levels clears the old Bot effort', (tester) async {
@@ -270,26 +338,5 @@ void main() {
     await open(tester, const BotsPage(), transport: fake);
     expect(find.text('安装 DS Bot'), findsOneWidget);
     expect(find.widgetWithText(FilledButton, '安装'), findsOneWidget);
-  });
-
-  testWidgets('the drawer folds the team into one 「DS Bot」 row that opens the Bots home', (tester) async {
-    await open(tester, const Scaffold(body: Column(children: [DsBotDrawerRow()])));
-    expect(find.byKey(const ValueKey('dsbot-drawer-row')), findsOneWidget);
-    expect(find.textContaining('3 个 Bot'), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey('dsbot-drawer-row')));
-    await frames(tester, 4);
-    expect(find.byType(BotsPage), findsOneWidget);
-    expect(tester.widget<AppPage>(find.byType(AppPage)).title, 'DS Bot');
-  });
-
-  testWidgets('without DS Bot the drawer row draws nothing', (tester) async {
-    final fake = FakeDsBotTransport();
-    fake.handlers['hello'] = (_) => throw const DshHttpException(404, 'missing');
-    await open(
-      tester,
-      const Scaffold(body: Column(children: [DsBotDrawerRow()])),
-      transport: fake,
-    );
-    expect(find.byKey(const ValueKey('dsbot-drawer-row')), findsNothing);
   });
 }

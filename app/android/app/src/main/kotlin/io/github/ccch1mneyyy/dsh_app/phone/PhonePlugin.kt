@@ -12,16 +12,19 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillDrafts
-import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillBridge
 import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillReplaySelections
 import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillReplayApps
+import io.github.ccch1mneyyy.dsh_app.phone.trace.PhoneTraceSelfCheck
 import io.github.ccch1mneyyy.dsh_app.runtime.RuntimeController
 import io.github.ccch1mneyyy.dsh_app.runtime.PhoneSkillBundleReader
 import io.github.ccch1mneyyy.dsh_app.phone.a11y.OverlayPrefs
+import io.github.ccch1mneyyy.dsh_app.notify.LiveActivity
 import io.github.ccch1mneyyy.dsh_app.phone.background.PrivilegedActionGate
+import io.github.ccch1mneyyy.dsh_app.phone.trace.PhoneTraceChannel
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
+import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
@@ -34,14 +37,22 @@ import java.util.concurrent.Executors
  */
 class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandler, EventChannel.StreamHandler, PluginRegistry.NewIntentListener {
     private lateinit var methods: MethodChannel
+    private lateinit var settingsObservingChannel: MethodChannel
+    private lateinit var operatorChannel: MethodChannel
+    private var operatorClient: PhoneOperatorBridge.Client? = null
     private lateinit var events: EventChannel
     private lateinit var previewEvents: EventChannel
+    private var messenger: BinaryMessenger? = null
+    private var traceMethodChannel: MethodChannel? = null
     private val previewOwner = Any()
+    private val settingsObserverOwner = Any()
+    private var settingsObserving = false
     private var previewTaskId: Long? = null
     private var previewSink: EventChannel.EventSink? = null
+    private var previewLifecycleRegistered = false
     private val previewLifecycle = object : Application.ActivityLifecycleCallbacks {
         override fun onActivityPaused(host: Activity) {
-            if (activity?.activity === host) control.preview.removeConsumer(previewOwner)
+            if (activity?.activity === host) boundControl?.removePreviewConsumerIfInitialized(previewOwner)
         }
         override fun onActivityResumed(host: Activity) {
             if (activity?.activity === host) attachPreviewConsumer()
@@ -53,12 +64,16 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
         override fun onActivityDestroyed(host: Activity) {}
     }
     private lateinit var appContext: Context
-    private lateinit var control: PhoneControl
+    private var boundControl: PhoneControl? = null
+    private var companion: CompanionPhoneBridge? = null
+    private var companionScreen: CompanionScreenBridge? = null
+    private var traceChannel: PhoneTraceChannel? = null
     private var activity: ActivityPluginBinding? = null
     private var sink: ((Map<String, Any?>) -> Unit)? = null
+    private var sinkGen = 0L
     private val main = Handler(Looper.getMainLooper())
-    private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "dsh-phone-plugin").apply { isDaemon = true } }
-    private val controlIo = Executors.newSingleThreadExecutor { r -> Thread(r, "dsh-phone-control").apply { isDaemon = true } }
+    private val io by lazy { Executors.newSingleThreadExecutor { r -> Thread(r, "dsh-phone-plugin").apply { isDaemon = true } } }
+    private val controlIo by lazy { Executors.newSingleThreadExecutor { r -> Thread(r, "dsh-phone-control").apply { isDaemon = true } } }
     @Volatile private var promptOwner = Any()
     @Volatile private var attached = false
     @Volatile private var skillClient: PhoneSkillDrafts.Client? = null
@@ -69,20 +84,72 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
     private var skillSelectionRequest = Any()
     private val privilegedActions = PrivilegedActionGate()
 
+    private val control: PhoneControl get() = ensureControl()
+
+    private fun bindControl(ctrl: PhoneControl): PhoneControl {
+        boundControl?.let { return it }
+        boundControl = ctrl
+        skillClient = ctrl.skillDrafts.attachClient()
+        companion = CompanionPhoneBridge(ctrl, main, io, controlIo) { attached }
+        if (settingsObserving) ctrl.setSettingsObserving(settingsObserverOwner, true)
+        activity?.activity?.let { ctrl.prompts.attachActivity(promptOwner, it) }
+        return ctrl
+    }
+
+    private fun ensureControl(): PhoneControl =
+        boundControl ?: bindControl(PhoneControl.get(appContext))
+
+    private fun ensureCompanionScreen(): CompanionScreenBridge {
+        companionScreen?.let { return it }
+        val target = checkNotNull(messenger)
+        return CompanionScreenBridge(appContext, ensureControl(), target).also { companionScreen = it }
+    }
+
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         appContext = binding.applicationContext
-        control = PhoneControl.get(appContext)
-        skillClient = control.skillDrafts.attachClient()
-        (appContext as Application).registerActivityLifecycleCallbacks(previewLifecycle)
+        // Register in-memory activity visibility tracking before MainActivity.onResume() so lazy PhoneControl never misses foreground state.
+        (appContext as? Application)?.let(AppVisibility::register)
+        messenger = binding.binaryMessenger
         promptOwner = Any()
         attached = true
-        control.background.restoreKeptChannel()
         methods = MethodChannel(binding.binaryMessenger, "dsh/phone").also { it.setMethodCallHandler(this) }
+        settingsObservingChannel = MethodChannel(binding.binaryMessenger, SETTINGS_OBSERVING_CHANNEL).also { channel ->
+            channel.setMethodCallHandler { call, result ->
+                if (call.method != "setSettingsObserving") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                val observing = call.argument<Boolean>("observing") == true
+                settingsObserving = observing
+                if (observing) {
+                    val existing = boundControl ?: PhoneControl.peek()
+                    if (existing != null) {
+                        bindControl(existing).setSettingsObserving(settingsObserverOwner, true)
+                    } else {
+                        io.execute {
+                            val ctrl = PhoneControl.get(appContext)
+                            main.post {
+                                if (attached) {
+                                    bindControl(ctrl)
+                                    ctrl.setSettingsObserving(settingsObserverOwner, settingsObserving)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    (boundControl ?: PhoneControl.peek())?.setSettingsObserving(settingsObserverOwner, false)
+                }
+                result.success(null)
+            }
+        }
+        attachOperator(binding)
+        attachCompanionScreenLazy(binding)
+        attachTraceLazy(binding)
         events = EventChannel(binding.binaryMessenger, "dsh/phone/events").also { it.setStreamHandler(this) }
         previewEvents = EventChannel(binding.binaryMessenger, "dsh/phone/preview").also { channel ->
             channel.setStreamHandler(object : EventChannel.StreamHandler {
                 override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
-                    control.preview.removeConsumer(previewOwner)
+                    boundControl?.removePreviewConsumerIfInitialized(previewOwner)
                     previewTaskId = null
                     previewSink = null
                     val taskId = ((arguments as? Map<*, *>)?.get("taskId") as? Number)?.toLong()
@@ -90,46 +157,143 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                         events.error("invalid_task", "A current task ID is required", null)
                         return
                     }
+                    if (!previewLifecycleRegistered) {
+                        (appContext as Application).registerActivityLifecycleCallbacks(previewLifecycle)
+                        previewLifecycleRegistered = true
+                    }
                     previewTaskId = taskId
                     previewSink = events
                     attachPreviewConsumer()
                 }
                 override fun onCancel(arguments: Any?) {
-                    control.preview.removeConsumer(previewOwner)
+                    boundControl?.removePreviewConsumerIfInitialized(previewOwner)
                     previewTaskId = null
                     previewSink = null
                 }
             })
         }
+        // Only warm PhoneControl/kept channels off-main when Phone Control is enabled.
+        PhoneControl.prewarmIfEnabled(appContext) { ctrl ->
+            main.post { if (attached) bindControl(ctrl) }
+        }
+    }
+
+    private fun attachCompanionScreenLazy(binding: FlutterPlugin.FlutterPluginBinding) {
+        val target = binding.binaryMessenger
+        target.setMessageHandler(COMPANION_SCREEN_CHANNEL) { message, reply ->
+            if (!attached) {
+                reply.reply(null)
+                return@setMessageHandler
+            }
+            var realHandler: BinaryMessenger.BinaryMessageHandler? = null
+            val capture = object : BinaryMessenger by target {
+                override fun setMessageHandler(channel: String, handler: BinaryMessenger.BinaryMessageHandler?) {
+                    if (channel == COMPANION_SCREEN_CHANNEL) realHandler = handler
+                    target.setMessageHandler(channel, handler)
+                }
+            }
+            companionScreen = CompanionScreenBridge(appContext, ensureControl(), capture)
+            val handler = realHandler
+            if (handler != null) handler.onMessage(message, reply) else reply.reply(null)
+        }
+    }
+
+    private fun attachTraceLazy(binding: FlutterPlugin.FlutterPluginBinding) {
+        val target = binding.binaryMessenger
+        val channel = MethodChannel(target, TRACE_CHANNEL)
+        traceMethodChannel = channel
+        channel.setMethodCallHandler { call, result ->
+            if (!attached) {
+                result.notImplemented()
+                return@setMethodCallHandler
+            }
+            val ctrl = ensureControl()
+            traceMethodChannel = null
+            val real = PhoneTraceChannel(target, main, ctrl.traceIo, ctrl::traceRecords, ctrl.traceSelfCheck::read)
+            traceChannel = real
+            // Dispatch this first call through the exact same trace logic.
+            if (call.method !in setOf("list", "read", "readSelfCheck")) {
+                result.notImplemented()
+                return@setMethodCallHandler
+            }
+            val idKey = if (call.method == "readSelfCheck") "run_handle" else "trace_id"
+            val id = (call.arguments as? Map<*, *>)?.get(idKey) as? String
+            if (call.method != "list" && id == null) {
+                result.error("invalid_trace", "A trace ID is required", null)
+                return@setMethodCallHandler
+            }
+            ctrl.traceIo.execute {
+                val value = runCatching {
+                    if (call.method == "readSelfCheck") ctrl.traceSelfCheck.read(checkNotNull(id))
+                    else {
+                        val records = ctrl.traceRecords()
+                        if (call.method == "list") records.map { record -> record.filterKeys { it in TRACE_SUMMARY } }
+                        else records.firstOrNull { it["trace_id"] == id }
+                    }
+                }
+                main.post {
+                    if (attached) value.fold(result::success) { result.error("trace_read_failed", "Could not read phone counters", null) }
+                }
+            }
+        }
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
-        control.selfCheck.stop(promptOwner)
         attached = false
+        sinkGen++
+        settingsObserving = false
+        settingsObservingChannel.setMethodCallHandler(null)
+        val ctrl = boundControl
+        boundControl = null
+        if (ctrl != null) {
+            ctrl.setSettingsObserving(settingsObserverOwner, false)
+            ctrl.stopSelfChecks(promptOwner)
+            operatorClient?.let { ctrl.operatorBridge.detach(it) }
+            skillClient?.let { ctrl.skillReplaySelections.retireClient(it); ctrl.skillDrafts.retireClient(it) }
+            ctrl.removePreviewConsumerIfInitialized(previewOwner)
+            ctrl.cancelUnwantedBackgroundPendingIfInitialized()
+            ctrl.prompts.detachOwner(promptOwner)
+            sink?.let { ctrl.removeSink(it) }
+        }
+        operatorClient = null
+        operatorChannel.setMethodCallHandler(null)
+        companion?.detach()
+        companion = null
+        companionScreen?.close() ?: messenger?.setMessageHandler(COMPANION_SCREEN_CHANNEL, null)
+        companionScreen = null
+        traceChannel?.close()
+        traceChannel = null
+        traceMethodChannel?.setMethodCallHandler(null)
+        traceMethodChannel = null
+        messenger = null
         skillSelectionRequest = Any()
         skillInspection = null
-        skillClient?.let { control.skillReplaySelections.retireClient(it); control.skillDrafts.retireClient(it) }
         skillClient = null
-        (appContext as Application).unregisterActivityLifecycleCallbacks(previewLifecycle)
-        control.preview.removeConsumer(previewOwner)
+        if (previewLifecycleRegistered) {
+            (appContext as Application).unregisterActivityLifecycleCallbacks(previewLifecycle)
+            previewLifecycleRegistered = false
+        }
         previewTaskId = null
         previewSink = null
         previewEvents.setStreamHandler(null)
-        control.background.cancelUnwantedPending()
-        control.prompts.detachOwner(promptOwner)
         activity?.removeOnNewIntentListener(this)
         activity = null
         methods.setMethodCallHandler(null)
         events.setStreamHandler(null)
-        sink?.let { control.removeSink(it) }
         sink = null
     }
 
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
         activity = binding
         binding.addOnNewIntentListener(this)
-        control.prompts.attachActivity(promptOwner, binding.activity)
-        control.prompts.handleOpenIntent(binding.activity.intent)
+        val intent = binding.activity.intent
+        val existing = boundControl ?: PhoneControl.peek()
+            ?: if (intent?.action == PHONE_PROMPT_ACTION) PhoneControl.get(appContext) else null
+        if (existing != null) {
+            val ctrl = bindControl(existing)
+            ctrl.prompts.attachActivity(promptOwner, binding.activity)
+            if (intent != null) ctrl.prompts.handleOpenIntent(intent)
+        }
         attachPreviewConsumer()
     }
 
@@ -138,9 +302,11 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
     override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) = onAttachedToActivity(binding)
 
     override fun onDetachedFromActivity() {
-        control.preview.removeConsumer(previewOwner)
+        val ctrl = boundControl
+        ctrl?.stopTraceSelfCheckIfInitialized(promptOwner)
+        ctrl?.removePreviewConsumerIfInitialized(previewOwner)
         activity?.removeOnNewIntentListener(this)
-        control.prompts.attachActivity(promptOwner, null)
+        ctrl?.prompts?.attachActivity(promptOwner, null)
         activity = null
     }
 
@@ -153,7 +319,16 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
         }
     }
 
-    override fun onNewIntent(intent: Intent): Boolean = attached && control.prompts.handleOpenIntent(intent)
+    override fun onNewIntent(intent: Intent): Boolean {
+        if (!attached) return false
+        val existing = boundControl ?: PhoneControl.peek()
+        val ctrl = when {
+            existing != null -> bindControl(existing)
+            intent.action == PHONE_PROMPT_ACTION -> ensureControl()
+            else -> return false
+        }
+        return ctrl.prompts.handleOpenIntent(intent)
+    }
 
     /** Runs [block] on the plugin thread and answers on the main thread. */
     private fun async(result: MethodChannel.Result, shortControl: Boolean = false, block: () -> Any?) {
@@ -187,9 +362,92 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
         }
     }
 
+    private fun attachOperator(binding: FlutterPlugin.FlutterPluginBinding) {
+        val channel = MethodChannel(binding.binaryMessenger, "dsh/phone/operator")
+        val client = object : PhoneOperatorBridge.Client {
+            override fun start(arguments: Map<String, Any?>, complete: (Any?) -> Unit) {
+                main.post {
+                    val bridge = boundControl?.operatorBridge
+                    val id = arguments.getValue("invocation") as String
+                    val remaining = if (attached && operatorClient === this && bridge != null) bridge.startBudgetMs(this, id) else null
+                    if (remaining == null) {
+                        complete(null)
+                        return@post
+                    }
+                    try {
+                        val current = arguments + ("deadlineRemainingMs" to remaining)
+                        channel.invokeMethod("operatorStart", current, object : MethodChannel.Result {
+                            override fun success(value: Any?) = complete(value)
+                            override fun notImplemented() = complete(null)
+                            override fun error(code: String, message: String?, details: Any?) = complete(null)
+                        })
+                    } catch (_: RuntimeException) { complete(null) }
+                }
+            }
+            override fun cancel(invocation: String) {
+                main.post { channel.invokeMethod("operatorCancel", mapOf("invocation" to invocation)) }
+            }
+        }
+        operatorClient = client
+        operatorChannel = channel
+        channel.setMethodCallHandler { call, result ->
+            // Register once after Dart has installed its handler. A cold engine must not read a screen.
+            if (call.method == "operatorReady") {
+                val ready = attached && operatorClient === client && call.argument<Boolean>("ready") != false
+                if (ready) ensureControl().operatorBridge.attach(client)
+                else (boundControl ?: PhoneControl.peek())?.operatorBridge?.detach(client)
+                result.success(ready)
+                return@setMethodCallHandler
+            }
+            if (call.method != "operatorStep" && call.method != "operatorAbort") {
+                result.notImplemented()
+                return@setMethodCallHandler
+            }
+            val bridge = ensureControl().operatorBridge
+            val id = call.argument<String>("invocation")
+            if (call.method == "operatorAbort") {
+                result.success(id != null && bridge.abort(client, id))
+                return@setMethodCallHandler
+            }
+            val name = call.argument<String>("name")
+            val args = call.argument<Map<String, Any?>>("arguments")
+            if (id == null || name == null || args == null) { result.error("invalid_step", null, null); return@setMethodCallHandler }
+            bridge.step(client, id, name, args) { value ->
+                val output = PhoneOperatorBridge.output(value, name)
+                main.post { result.success(output) }
+            }
+        }
+    }
+
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        if (call.method.startsWith("companionPhone")) {
+            ensureControl()
+            if (companion?.handle(call, result) == true) return
+        }
         when (call.method) {
-            "status" -> control.status { complete(result, it) }
+            "companionScreenState" -> {
+                val screen = ensureCompanionScreen()
+                val args = call.arguments as? Map<*, *>
+                if (args?.get("op") == "finish") async(result) { screen.state(args) }
+                else result.success(screen.state(args))
+            }
+            "companionScreenSample" -> {
+                val screen = ensureCompanionScreen()
+                async(result) { screen.sample(call.arguments as? Map<*, *>) }
+            }
+            "status" -> {
+                val existing = boundControl ?: PhoneControl.peek()
+                if (existing != null) {
+                    bindControl(existing).status { complete(result, it) }
+                } else {
+                    io.execute {
+                        val ctrl = PhoneControl.get(appContext)
+                        main.post { if (attached) bindControl(ctrl) }
+                        ctrl.status { complete(result, it) }
+                    }
+                }
+            }
+            "setCompanionSessions" -> result.success(control.setCompanionSessions((call.arguments as? Map<*, *>)?.get("ids")))
             "androidShellStatus" -> async(result, shortControl = true) { control.shell.status() }
             "configureAndroidShell" -> {
                 val args = call.arguments as? Map<*, *>
@@ -224,6 +482,7 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
             }
             "retryTaskInterruptionStorage" -> async(result) { control.retryTaskInterruptionStorage() }
             "startPhoneSelfCheck", "phoneSelfCheckStatus", "cancelPhoneSelfCheck" -> selfCheckCall(call, result)
+            "startPhoneTraceSelfCheck", "cancelPhoneTraceSelfCheck" -> traceSelfCheckCall(call, result)
             "setBackgroundParallelLimit" -> async(result, shortControl = true) {
                 val args = call.arguments as? Map<*, *>
                 control.setBackgroundParallelLimit(if (args != null && args.keys == setOf("limit")) args["limit"] else null)
@@ -232,12 +491,11 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                 val args = call.arguments as? Map<*, *>
                 control.background.setBackgroundViewport(if (args != null && args.keys == setOf("preset")) args["preset"] else null)
             }
-            "setSkillSavePrompt" -> {
-                val enabled = (call.arguments as? Map<*, *>)?.get("enabled") as? Boolean
-                if (enabled == null) result.success(false)
-                else async(result, shortControl = true) { control.setSkillSavePrompt(enabled) }
+            "skills.list", "skills.get", "skills.setLearn", "skills.accept", "skills.discard", "skills.save",
+            "skills.previewImport", "skills.importMarkdown", "skills.removeScript", "skills.renameScriptParameter",
+            "skills.setEnabled", "skills.restore", "skills.delete" -> control.skillsCall(call.method, call.arguments) { value ->
+                main.post { result.success(value) }
             }
-            "skillDraft", "saveSkillDraft", "discardSkillDraft" -> skillCall(call, result)
             "inspectSkillReplay" -> inspectSkillReplay(call, result)
             "prepareSkillReplay" -> prepareSkillReplay(call, result)
             "discardSkillReplay" -> {
@@ -252,7 +510,7 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
             "setBackgroundKeep" -> {
                 val selected = call.argument<String>("mode").orEmpty()
                 val enabled = call.argument<Boolean>("enabled") == true
-                control.selfCheck.stop()
+                control.stopSelfChecks()
                 val (ticket, failure) = control.background.changeKeep(selected, enabled)
                 if (ticket == null) result.success(control.background.keepFailure(failure!!))
                 else async(result, shortControl = true) { control.background.saveKeep(ticket) }
@@ -271,7 +529,7 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
             "setEnabled" -> {
                 val enabled = call.argument<Boolean>("enabled") == true
                 if (!enabled) {
-                    control.selfCheck.stop()
+                    control.stopSelfChecks()
                     privilegedActions.select()
                     val cleared = control.background.clearKeep()
                     controlIo.execute { control.background.saveKeep(cleared) }
@@ -290,7 +548,7 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
             "testScreen" -> async(result) { control.testScreen() }
             "setBackgroundMode" -> {
                 val mode = call.argument<String>("mode") ?: "off"
-                control.selfCheck.stop()
+                control.stopSelfChecks()
                 val live = stillWanted(privilegedActions.select())
                 // A mode intent revokes keep before it waits behind any older long operation.
                 control.background.clearKeepForMode(mode)?.let { cleared ->
@@ -324,6 +582,26 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
             // l10n:keep agent stop reason
             "stopTask" -> result.success(if (call.hasArgument("taskId") && taskId(call) == null) false
                 else control.stopTask("用户在 App 里停止", taskId(call)))
+            "parkedBackgroundDisplay" -> result.success(taskId(call)?.let(control::parkedDisplay))
+            "localSessionRemoved", "localTurnStarted" -> {
+                val launch = when (val value = call.argument<Any>("launch")) {
+                    is Int -> value.toLong()
+                    is Long -> value
+                    else -> -1L
+                }
+                val session = PhoneCaller.identifier(call.argument<Any>("sessionId"))
+                val original = promptOwner
+                async(result) { attached && original === promptOwner && launch >= 0 && session != null &&
+                    if (call.method == "localSessionRemoved") control.localSessionRemoved(launch, session) else control.localTurnStarted(launch, session) }
+            }
+            "takeOverBackgroundTask" -> {
+                val id = taskId(call)
+                if (id == null || id <= 0L) result.success(mapOf("state" to "notMoved", "reason" to "invalidTaskId"))
+                else controlIo.execute {
+                    try { control.takeOverBackgroundTask(id) { value -> complete(result, Result.success(value)) } }
+                    catch (e: Exception) { complete(result, Result.failure(e)) }
+                }
+            }
             "retryTaskCleanup" -> async(result) { taskId(call)?.let(control::retryTaskCleanup) == true }
             "resumeTask" -> result.success(taskId(call)?.let(control::resumeTask) == true)
             "pauseTask" -> result.success(taskId(call)?.let { control.pauseTask(it, call.argument<Boolean>("paused") == true) } == true)
@@ -341,13 +619,23 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                 val id = call.argument<String>("requestId")
                 result.success(id != null && id.length in 1..200 && control.prompts.cancel(id))
             }
-            // 设置 → 手机操控 → 悬浮条: {idleOpacity 0.3–1, autoCollapse}; a showing overlay follows at once.
+            // 设置 → 手机操控 → 悬浮条: {idleOpacity 0.3–1, autoCollapse, edgeGlow, systemIsland}; a showing overlay follows at once.
             "overlayPrefs" -> result.success(OverlayPrefs.read(appContext).toMap())
             "setOverlayPrefs" -> result.success(OverlayPrefs.write(appContext, call.arguments as? Map<*, *>).toMap())
+            // Whether the phone has its own island for the task (「用系统灵动岛显示」 shows only then). Off the main thread: a binder call on HyperOS.
+            "systemIsland" -> async(result) { LiveActivity.islandSupport(appContext) }
+            // {packages}: each installed app's name and icon (PNG, 96 px, unmasked) for the skills page; missing apps are left out.
+            "appInfo" -> async(result) { PhoneAppInfo.read(appContext, call.argument<List<String>>("packages").orEmpty()) }
+            // {sessionId, text}: what DSH last said in the conversation driving the phone, for the island's card; null text forgets it.
+            "setPhoneThought" -> {
+                val session = call.argument<String>("sessionId")?.takeIf { it.length in 1..200 }
+                if (session != null) PhoneThoughts.set(session, call.argument<String>("text"))
+                result.success(session != null)
+            }
             else -> result.notImplemented()
         }
         if (call.method == "setBackgroundMode" || call.method == "adbConnect" || call.method == "requestShizukuPermission") {
-            control.emitStatus()
+            boundControl?.emitStatus()
         }
     }
 
@@ -381,6 +669,22 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
         result.success(value)
     }
 
+    private fun traceSelfCheckCall(call: MethodCall, result: MethodChannel.Result) {
+        val owner = promptOwner
+        val args = call.arguments as? Map<*, *>
+        val start = call.method == "startPhoneTraceSelfCheck"
+        if (args == null || args["v"] !is Int || args["v"] != 1 ||
+            args.keys != (if (start) setOf("v") else setOf("v", "run_handle")) ||
+            !start && args["run_handle"] !is String) {
+            result.success(PhoneTraceSelfCheck.refused("invalid")); return
+        }
+        val host = activity?.activity
+        val live = { attached && promptOwner === owner && host != null && activity?.activity === host && AppVisibility.isResumed(host) }
+        result.success(if (start) {
+            if (live()) control.startTraceSelfCheck(owner, live) else PhoneTraceSelfCheck.refused("unavailable")
+        } else control.traceSelfCheck.cancel(owner, args["run_handle"] as String))
+    }
+
     /** Capture this attachment, never borrow the Client from a newer engine when queued work runs. */
     private fun replayRejected(reason: String): Map<String, Any?> = mapOf("kind" to "rejected", "reason" to reason)
 
@@ -391,6 +695,7 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
     private fun inspectSkillReplay(call: MethodCall, result: MethodChannel.Result) {
         val args = call.arguments as? Map<*, *>
         val name = args?.get("skillId") as? String
+        val ctrl = ensureControl()
         val client = skillClient
         val host = activity?.activity
         skillInspection = null
@@ -403,7 +708,7 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
         }
         val runtime = RuntimeController.get(appContext)
         val origin = runtime.capturePhoneSkillOrigin()
-        val epoch = control.skillDrafts.currentEpoch()
+        val epoch = ctrl.skillDrafts.currentEpoch()
         if (origin == null) { result.success(replayRejected("stale")); return }
         runtime.readPhoneSkillBundle(origin, name, null, PhoneSkillReplayApps.descriptors) { read ->
             if (read !is PhoneSkillBundleReader.Read.Accepted) {
@@ -474,26 +779,6 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
         }
     }
 
-    private fun skillCall(call: MethodCall, result: MethodChannel.Result) {
-        val client = skillClient
-        if (client == null) { result.success(PhoneSkillBridge.rejected("stale")); return }
-        controlIo.execute {
-            fun finish(value: Map<String, Any?>) {
-                main.post {
-                    if (skillClient === client) result.success(value)
-                    else result.success(PhoneSkillBridge.rejected("stale"))
-                }
-            }
-            if (call.method == "skillDraft" && (call.arguments as? Map<*, *>)?.get("action") == "check_save") {
-                control.skillBridge.checkSave(client, call.arguments, ::finish)
-            } else {
-                val value = try { control.skillBridge.call(client, call.method, call.arguments) }
-                    catch (_: Exception) { PhoneSkillBridge.rejected("io") }
-                finish(value)
-            }
-        }
-    }
-
     private fun taskId(call: MethodCall): Long? = when (val id = call.argument<Any>("taskId")) {
         is Int -> id.toLong().takeIf { it > 0 }
         is Long -> id.takeIf { it > 0 }
@@ -555,15 +840,42 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
     }
 
     override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
-        sink?.let { control.removeSink(it) }
+        val gen = ++sinkGen
+        val existing = boundControl ?: PhoneControl.peek()
+        if (existing != null) {
+            attachSink(bindControl(existing), events)
+        } else {
+            io.execute {
+                val ctrl = PhoneControl.get(appContext)
+                main.post {
+                    if (attached && gen == sinkGen) {
+                        attachSink(bindControl(ctrl), events)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun attachSink(ctrl: PhoneControl, events: EventChannel.EventSink) {
+        sink?.let { ctrl.removeSink(it) }
         val s: (Map<String, Any?>) -> Unit = { events.success(it) }
         sink = s
-        control.addSink(s)
+        ctrl.addSink(s)
     }
 
     override fun onCancel(arguments: Any?) {
-        sink?.let { control.removeSink(it) }
+        sinkGen++
+        sink?.let { boundControl?.removeSink(it) }
         sink = null
+    }
+
+    companion object {
+        private const val PHONE_PROMPT_ACTION = "io.github.ccch1mneyyy.dsh_app.phone.OPEN_PROMPT"
+        private const val SETTINGS_OBSERVING_CHANNEL = "dsh/phone/settings_observing"
+        private const val COMPANION_SCREEN_CHANNEL = "dsh/companion_screen/state"
+        private const val TRACE_CHANNEL = "dsh/phone/trace"
+        private val TRACE_SUMMARY = setOf("trace_id", "task_id", "start_ms", "end_ms", "completed", "call_count",
+            "calls_truncated", "waits_truncated", "persisted", "storage_error")
     }
 
 }

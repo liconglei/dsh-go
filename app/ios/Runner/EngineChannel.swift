@@ -83,11 +83,13 @@ private final class NativeEngine {
   private typealias GuestConfig = @convention(c) (Int32, UnsafePointer<CChar>) -> Int32
   private let guestConfig: GuestConfig
   private typealias Stop = @convention(c) () -> Void
+  private typealias ObserveLifecycle = @convention(c) (Int32, Int32) -> Void
   private typealias Text = @convention(c) () -> UnsafeMutablePointer<CChar>?
   private typealias Free = @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
 
   private let start: Start
   private let stopEngine: Stop
+  private let observeLifecycle: ObserveLifecycle
   private let state: Text
   private let drain: Text
   private let free: Free
@@ -114,6 +116,7 @@ private final class NativeEngine {
     guestConfig = try symbol("dsh_host_guest_config", as: GuestConfig.self)
     start = try symbol("dsh_host_start", as: Start.self)
     stopEngine = try symbol("dsh_host_stop", as: Stop.self)
+    observeLifecycle = try symbol("dsh_host_set_lifecycle", as: ObserveLifecycle.self)
     state = try symbol("dsh_host_state", as: Text.self)
     drain = try symbol("dsh_host_drain", as: Text.self)
     free = try symbol("dsh_host_free", as: Free.self)
@@ -158,6 +161,9 @@ private final class NativeEngine {
   }
 
   func stop() { stopEngine() }
+  func updateLifecycle(foreground: Bool, continued: Bool) {
+    observeLifecycle(foreground ? 1 : 0, continued ? 1 : 0)
+  }
 
   func currentState() -> [String: Any] { (read(state) as? [String: Any]) ?? [:] }
 
@@ -277,7 +283,7 @@ private enum IOSContainerPaths {
 /// Tells the engine when the app moves between foreground and background. It only ever
 /// repeats this idempotent observation, never a tool or a prompt.
 private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
-  private var foreground = false
+  private(set) var foreground = false
   private var revision = 1
   private var generation = 0
   private var origin: String?
@@ -288,13 +294,17 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
   private(set) var failure: String?
   private var continuedProcessing = false
   private var pictureInPicture = false
-  var continued: Bool { continuedProcessing || pictureInPicture }
+  private var backgroundAudio = false
+  private var backgroundLocation = false
+  private var voiceCall = false
+  var continued: Bool { continuedProcessing || pictureInPicture || backgroundAudio || backgroundLocation || voiceCall }
   private var retryDelay = 1.0
   private var retry: DispatchWorkItem?
   private var task: URLSessionTask?
   private var failures = 0
 
   private let queue: DispatchQueue
+  private let updateNative: (Bool, Bool) -> Void
   private let changed: () -> Void
   private let lostServer: () -> Void
   private lazy var session: URLSession = {
@@ -308,8 +318,10 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
     return URLSession(configuration: configuration, delegate: self, delegateQueue: delegateQueue)
   }()
 
-  init(queue: DispatchQueue, changed: @escaping () -> Void, lostServer: @escaping () -> Void) {
+  init(queue: DispatchQueue, updateNative: @escaping (Bool, Bool) -> Void,
+       changed: @escaping () -> Void, lostServer: @escaping () -> Void) {
     self.queue = queue
+    self.updateNative = updateNative
     self.changed = changed
     self.lostServer = lostServer
   }
@@ -322,27 +334,39 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
   }
 
   func observe(foreground: Bool) {
-    resetRetry()
     self.foreground = foreground
-    revision += 1
-    failures = 0
-    push()
+    observed()
   }
 
   /// The system is letting the engine keep running in the background.
   func observe(continued: Bool) {
     guard continued != continuedProcessing else { return }
-    resetRetry()
     continuedProcessing = continued
-    revision += 1
-    failures = 0
-    push()
+    observed()
   }
 
   func observe(pictureInPicture: Bool) {
     guard pictureInPicture != self.pictureInPicture else { return }
-    resetRetry()
     self.pictureInPicture = pictureInPicture
+    observed()
+  }
+
+  func observe(backgroundAudio: Bool, backgroundLocation: Bool) {
+    guard self.backgroundAudio != backgroundAudio || self.backgroundLocation != backgroundLocation else { return }
+    self.backgroundAudio = backgroundAudio
+    self.backgroundLocation = backgroundLocation
+    observed()
+  }
+
+  func observe(voiceCall: Bool) {
+    guard voiceCall != self.voiceCall else { return }
+    self.voiceCall = voiceCall
+    observed()
+  }
+
+  private func observed() {
+    updateNative(foreground, continued)
+    resetRetry()
     revision += 1
     failures = 0
     push()
@@ -366,7 +390,8 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
 
   func status() -> [String: Any?] {
     ["foreground": foreground, "continued": continued, "pictureInPicture": pictureInPicture,
-     "continuedProcessing": continuedProcessing, "revision": revision,
+     "continuedProcessing": continuedProcessing, "backgroundAudio": backgroundAudio,
+     "backgroundLocation": backgroundLocation, "voiceCall": voiceCall, "revision": revision,
      "acknowledgedRevision": acknowledged < 0 ? nil : acknowledged, "error": failure]
   }
 
@@ -413,10 +438,10 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
     if cookie == nil {
       authenticate(origin: origin, token: token, current: current) { [weak self] code in
         guard let self else { return }
-        if let code { done(code) } else { self.send(origin: origin, revision: revision, done: done) }
+        if let code { done(code) } else { self.send(origin: origin, revision: revision, current: current, done: done) }
       }
     } else {
-      send(origin: origin, revision: revision, done: done)
+      send(origin: origin, revision: revision, current: current, done: done)
     }
   }
 
@@ -439,28 +464,32 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
     task?.resume()
   }
 
-  private func send(origin: String, revision: Int, done: @escaping (String?) -> Void) {
+  private func send(origin: String, revision: Int, current: @escaping () -> Bool, done: @escaping (String?) -> Void) {
     guard let url = URL(string: origin + "/dsh-go/v1/lifecycle"), let cookie else { return done("ios_lifecycle_endpoint") }
     var request = URLRequest(url: url)
     request.httpMethod = "POST"
     request.setValue(cookie, forHTTPHeaderField: "Cookie")
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    // Only actual system-backed execution counts: an active continued task or
-    // a playing, unsuspended PiP with its owned audio session. A setting alone does not.
-    let foreground = self.foreground || continued
+    // Only observed execution sources count: continued processing, PiP, playing
+    // owned audio or delivered background location. A setting alone never grants it.
+    let foreground = self.foreground
+    let continuous = !foreground && continued
     let body: [String: Any] = [
       "operation": "host", "revision": revision, "foreground": foreground,
       "computePermission": continued ? "granted" : "denied",
     ]
     request.httpBody = try? JSONSerialization.data(withJSONObject: body)
     task = session.dataTask(with: request) { [weak self] data, response, error in
-      guard let self else { return }
+      guard let self, current() else { return }
       guard error == nil, let http = response as? HTTPURLResponse else { return done("ios_lifecycle_unavailable") }
       if http.statusCode == 401 { self.cookie = nil }
       guard http.statusCode == 200, let data,
         let ack = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-        (ack["v"] as? Int) == 1, let host = ack["host"] as? [String: Any],
-        (host["revision"] as? Int) == revision, (host["foreground"] as? Bool) == foreground,
+        (ack["v"] as? Int) == 1, (ack["observationRevision"] as? Int) == revision,
+        let host = ack["host"] as? [String: Any], (host["foreground"] as? Bool) == foreground,
+        let nativeHost = ack["nativeHost"] as? [String: Any],
+        (nativeHost["available"] as? Int) == 1, (nativeHost["clockFailed"] as? Int) == 0,
+        ((host["computePermission"] as? String) == "granted") == continuous,
         (ack["closed"] as? Bool) == false, (ack["blocked"] as? Bool) == false
       else { return done(http.statusCode == 200 ? "ios_lifecycle_ack" : "ios_lifecycle_control") }
       done(nil)
@@ -505,6 +534,9 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
   private var skillOwner: EngineSkills.Owner?
   private lazy var lifecycle = EngineLifecycle(
     queue: queue,
+    updateNative: { [weak self] foreground, continued in
+      self?.native?.updateLifecycle(foreground: foreground, continued: continued)
+    },
     changed: { [weak self] in self?.lifecycleChanged() },
     lostServer: { [weak self] in self?.restartAfterLostServer() })
 
@@ -537,7 +569,12 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
   private var secrets: [String] = []
 
   private var backgroundTask = UIBackgroundTaskIdentifier.invalid
+  // Main-thread owner: replaced before each pause observation, cleared on release.
+  private var pauseObservation: (owner: UUID, revision: Int?)?
   private let continued = ContinuedRun()
+  private let backgroundProtection = IOSBackgroundProtection()
+  private var backgroundProtectionActive = false // Main-thread observation.
+  private var backgroundProtectionStatus: [String: Any] = [:] // Engine queue only.
   // Main-thread sources: a native phone task may begin before Flutter's new
   // conversation has appeared in its session list.
   private var localTurnRunning = false
@@ -562,6 +599,39 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
     queue.async { [self] in
       skillOwner = skills.attachOwner()
     }
+    backgroundProtection.onChange = { [weak self] status in
+      guard let self else { return }
+      let audio = status["audioActive"] as? Bool == true
+      let location = status["locationActive"] as? Bool == true
+      let lost = backgroundProtectionActive && !(audio || location)
+      backgroundProtectionActive = audio || location
+      var pauseOwner: UUID?
+      if lost, UIApplication.shared.applicationState == .background {
+        if backgroundTask == .invalid {
+          backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "dsh.engine.pause") { [weak self] in
+            self?.endBackgroundTask()
+          }
+        }
+        let owner = UUID()
+        pauseObservation = (owner, nil)
+        pauseOwner = owner
+      }
+      queue.async {
+        self.backgroundProtectionStatus = status
+        self.lifecycle.observe(backgroundAudio: audio, backgroundLocation: location)
+        if let pauseOwner {
+          self.bindPauseObservation(pauseOwner)
+          if self.native?.currentState()["phase"] as? String != "running" {
+            DispatchQueue.main.async { [self] in
+              if self.pauseObservation?.owner == pauseOwner { self.endBackgroundTask() }
+            }
+          }
+        }
+        self.emitStatus()
+      }
+    }
+    let protectionStatus = backgroundProtection.status()
+    queue.async { [self] in backgroundProtectionStatus = protectionStatus }
     continued.onChange = { [weak self] running in
       guard let self else { return }
       // Recording the pause takes a moment, and the process is about to stop.
@@ -570,8 +640,11 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
           self?.endBackgroundTask()
         }
       }
+      let pauseOwner = UUID()
+      pauseObservation = (pauseOwner, nil)
       queue.async {
         self.lifecycle.observe(continued: running)
+        self.bindPauseObservation(pauseOwner)
         self.emitStatus()
       }
     }
@@ -580,6 +653,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
         guard let self else { return }
         self.phoneTaskRunning = active
         self.continued.update(running: self.localTurnRunning || active)
+        self.backgroundProtection.update(taskRunning: self.localTurnRunning || active)
       }
       IOSPetOverlay.shared.onKeepingAliveChanged = { [weak self] active in
         self?.queue.async { [weak self] in
@@ -589,6 +663,35 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
       }
       let active = IOSPetOverlay.shared.isKeepingAlive
       queue.async { [self] in lifecycle.observe(pictureInPicture: active) }
+      IOSSpeechChannel.onBackgroundCallChanged = { [weak self] active in
+        guard let self else { return }
+        var pauseOwner: UUID?
+        if !active, UIApplication.shared.applicationState == .background {
+          if self.backgroundTask == .invalid {
+            self.backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "dsh.engine.pause") { [weak self] in
+              self?.endBackgroundTask()
+            }
+          }
+          let owner = UUID()
+          self.pauseObservation = (owner, nil)
+          pauseOwner = owner
+        }
+        self.queue.async { [weak self] in
+          guard let self else { return }
+          self.lifecycle.observe(voiceCall: active)
+          if let pauseOwner {
+            self.bindPauseObservation(pauseOwner)
+            if self.native?.currentState()["phase"] as? String != "running" {
+              DispatchQueue.main.async { [self] in
+                if self.pauseObservation?.owner == pauseOwner { self.endBackgroundTask() }
+              }
+            }
+          }
+          self.emitStatus()
+        }
+      }
+      let callActive = IOSSpeechChannel.isBackgroundCallActive
+      queue.async { [self] in lifecycle.observe(voiceCall: callActive) }
     }
     let center = NotificationCenter.default
     center.addObserver(
@@ -660,6 +763,22 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
     if call.method == "containerPaths" {
       return result(IOSContainerPaths.snapshot(guestRoot: guestRoot, support: filesDirectory))
     }
+    if call.method == "backgroundProtection" { return result(backgroundProtection.status()) }
+    if call.method == "setBackgroundProtection" {
+      for key in ["audioEnabled", "locationEnabled"] where arguments[key] != nil {
+        guard arguments[key] is Bool else {
+          return result(FlutterError(code: "ios_background_invalid_arguments", message: "Expected boolean settings.", details: nil))
+        }
+      }
+      return result(backgroundProtection.set(
+        audioEnabled: arguments["audioEnabled"] as? Bool, locationEnabled: arguments["locationEnabled"] as? Bool))
+    }
+    if call.method == "openBackgroundProtectionSettings" {
+      guard UIApplication.shared.applicationState == .active,
+        let url = URL(string: UIApplication.openSettingsURLString) else { return result(false) }
+      UIApplication.shared.open(url, options: [:]) { opened in result(opened) }
+      return
+    }
     queue.async { [self] in
       do {
         initialize()
@@ -685,6 +804,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
           DispatchQueue.main.async { [self] in
             localTurnRunning = running
             continued.update(running: running || phoneTaskRunning)
+            backgroundProtection.update(taskRunning: running || phoneTaskRunning)
           }
           reply(nil)
         case "reset":
@@ -705,6 +825,19 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
         case "lastKnownGood":
           let none: [String] = []
           reply(["available": false, "at": nil, "disable": none, "enable": none, "changed": none, "patchChanged": false, "empty": true] as [String: Any?])
+        case "thirdPartyPlugins":
+          reply(ProfilePlugins.thirdPartyBundles(dshHome: dshHome))
+        case "disableThirdPartyPlugins":
+          guard pending == nil else { throw EngineFailure("runtime_not_stopped", "运行时正在安装或启动。") }
+          let phase = native?.currentState()["phase"] as? String ?? "idle"
+          if ["starting", "running", "stopping"].contains(phase) {
+            throw EngineFailure("runtime_not_stopped", "请先停止本机引擎再停用插件。")
+          }
+          let disabled = try ProfilePlugins.disableThirdPartyBundles(dshHome: dshHome)
+          if !disabled.isEmpty {
+            _ = appendLog("[dsh-app] disabled third-party plugin(s) for recovery: " + disabled.joined(separator: ", "), stream: "system")
+          }
+          reply(disabled)
         case "storageStatus":
           reply(["granted": false, "permission": false, "legacy": false, "guestPath": ""] as [String: Any])
         case "networkMetered":
@@ -829,6 +962,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
       "tidyingFiles": false,
       "continuedRun": lifecycle.continued,
       "lifecycle": lifecycle.status(),
+      "backgroundProtection": backgroundProtectionStatus,
     ]
   }
 
@@ -847,7 +981,11 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
     if error != nil, error != lastLifecycleError { emit(["type": "notice", "text": EngineChannel.notice]) }
     lastLifecycleError = error
     emitStatus()
-    if error == nil { endBackgroundTask() }
+    if error == nil, let acknowledged = lifecycle.status()["acknowledgedRevision"] as? Int {
+      DispatchQueue.main.async { [self] in
+        if let required = pauseObservation?.revision, acknowledged >= required { endBackgroundTask() }
+      }
+    }
   }
 
   // MARK: Install
@@ -1035,6 +1173,10 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
       }
       try writeInstructions(visualReplies: visualReplies)
+      let migrated = ProfilePatchMigration.migrate(dshHome: dshHome)
+      if !migrated.isEmpty {
+        _ = appendLog("[dsh-app] migrated deprecated DSH 0.3 config key(s): " + migrated.joined(separator: ", "), stream: "system")
+      }
       if native == nil { native = try NativeEngine() }
       for (key, value) in environment where key.uppercased().range(of: "KEY|TOKEN|SECRET|PASSWORD", options: .regularExpression) != nil {
         rememberSecret(value)
@@ -1071,6 +1213,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
       linuxSnapshot["addon"] = (native?.frameworks ?? "") + "/DshGuestBridge.framework/DshGuestBridge"
       linuxSnapshot["protectedPaths"] = protectedPaths
       try native?.configureGuest(linuxSnapshot)
+      native?.updateLifecycle(foreground: lifecycle.foreground, continued: lifecycle.continued)
       try native?.begin(
         runtime: installer.root.path, guest: guestRoot.path, home: dshHome.path, cache: cache.path,
         linuxDirectory: linuxDirectory.path, workspace: workspace.path, env: launchEnvironment)
@@ -1173,6 +1316,9 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
     let baseUrl = state["baseUrl"] as? String ?? ""
     finishGuestStartupTemporary(phase: phase)
     let running = phase == "running" && !requestedStop
+    if phase != lastPhase || token != lastToken {
+      DispatchQueue.main.async { [self] in backgroundProtection.update(engineRunning: running) }
+    }
     lifecycle.runtime(baseUrl: running ? baseUrl : nil, token: running ? token : nil)
     if !token.isEmpty { rememberSecret(token) }
 
@@ -1310,9 +1456,18 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
 
         ## 可视化回复（dsh-ui）
 
-        - 适合图表或卡片的真实数据可用 dsh-ui 围栏代码块，内容为单个 JSON 对象；普通对话用文字即可。
-        - 已支持的 type 包括 text、metric、chart、compare、steps、callout、options、confirm、stack、row；不知道字段时先查随包 dsh-go-ui 技能，不要猜。
-        - 不在卡片收集密码、密钥或验证码；options/confirm 放在回复末尾，等待用户反馈后再继续。
+        - 这个 App 能把 ```dsh-ui 围栏里的 JSON 画成原生卡片。只在比文字更清楚时用：比较数值、看趋势或占比、几个关键数字、方案对比、步骤进度、要用户点选；闲聊、单个数字、普通列表都不用。
+        - 写法：第一行单独写 ```dsh-ui，下一行起是 JSON，最后一行单独写 ```。直接写在正文里的 JSON 画不出来。
+        - 先用一两句话给结论，再放卡片；一条回复最多两张，同一份数据不要文字、表格、图表各写一遍。
+        - 围栏里只放一个 JSON 对象，不写注释和尾逗号，不超过 4 KB（交互卡 8 KB）。数据必须真实，估算或示例在 caption 里说明。
+        - 根节点用 stack，先写 type、title（交互卡还有 v、data、calc），最后写 children：卡片边写边出。
+        - 常用组件：stack / row {children}；text {text}；metric {label, value, tone?: good|warn|bad, caption?}；chart {kind: bar|hbar|line|area|donut, categories, series: [{name?, values}], unit?, caption?}（values 与 categories 等长）；compare {items: [{title, badge?, rows: [[名称, 值]]}]}（2–4 项）；steps {items: [{label, status: done|current|todo|failed}]}；callout {text, tone?: info|good|warn|bad}；options {id, options: [{label, description?}], multi?, freetext?}（≤8 项）；confirm {id, confirmLabel?, cancelLabel?}。
+        - 例：
+        ```dsh-ui
+        {"type":"stack","title":"近 4 个月支出","children":[{"type":"metric","label":"月均","value":"¥4,180"},{"type":"chart","kind":"bar","categories":["5月","6月","7月","8月"],"series":[{"values":[3800,4100,4520,4300]}],"unit":"元"}]}
+        ```
+        - 含 options 或 confirm 的卡片放在回复最后，然后结束这一轮；用户的选择会以 "[dsh-ui reply]" 开头的消息发回来。只问一个简单问题时用 ask_user_question。不要用卡片收集密码、密钥或验证码。
+        - 要写交互卡（"v":2，滑块、输入、公式）、题目或表单、函数图 plot、计时器 / 倒计时 / 清单、bar/hbar/line/area/donut 以外的图表，或 ```dsh-app 单文件 HTML 小应用（游戏、动画模拟这类 dsh-ui 做不到的）时，先加载 `dsh-go-visual` 技能，照它写。
 
         """
     }
@@ -1326,29 +1481,47 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
   @objc private func enteredBackground() {
     // A confirmation doesn't survive leaving the app: it would come back stale.
     MainActor.assumeIsolated { phone?.enteredBackground() }
-    queue.async { [self] in
-      guard native?.currentState()["phase"] as? String == "running" else {
-        lifecycle.observe(foreground: false)
-        return
+    backgroundProtection.update(background: true)
+    // Obtain the pause budget before a busy engine queue can leave us suspended.
+    // This is only time to record the pause, not a continued-processing grant.
+    if backgroundTask == .invalid, UIApplication.shared.applicationState == .background {
+      backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "dsh.engine.pause") { [weak self] in
+        self?.endBackgroundTask()
       }
-      DispatchQueue.main.async { [self] in
-        // The queue can be behind the app: it may be back in front by now.
-        if backgroundTask == .invalid, UIApplication.shared.applicationState == .background {
-          backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "dsh.engine.pause") { [weak self] in
-            self?.endBackgroundTask()
-          }
+    }
+    let pauseOwner = UUID()
+    pauseObservation = (pauseOwner, nil)
+    queue.async { [self] in
+      lifecycle.observe(foreground: false)
+      bindPauseObservation(pauseOwner)
+      if native?.currentState()["phase"] as? String != "running" {
+        DispatchQueue.main.async { [self] in
+          if pauseObservation?.owner == pauseOwner { endBackgroundTask() }
         }
       }
-      lifecycle.observe(foreground: false)
     }
   }
 
   @objc private func enteringForeground() {
+    backgroundProtection.update(background: false)
     queue.async { [self] in
       lifecycle.observe(foreground: true)
       collect()
     }
     endBackgroundTask()
+  }
+
+  /// Called on the engine queue; only the latest main-thread pause owner may bind an ACK.
+  private func bindPauseObservation(_ owner: UUID) {
+    let status = lifecycle.status()
+    guard let revision = status["revision"] as? Int else { return }
+    let acknowledged = status["acknowledgedRevision"] as? Int
+    DispatchQueue.main.async { [self] in
+      guard pauseObservation?.owner == owner, backgroundTask != .invalid else { return }
+      pauseObservation = (owner, revision)
+      // A no-op continued observation may already have been acknowledged.
+      if let acknowledged, acknowledged >= revision { endBackgroundTask() }
+    }
   }
 
   /// The expiration handler runs on the main thread and the task has to be over when it returns.
@@ -1360,6 +1533,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
     guard backgroundTask != .invalid else { return }
     UIApplication.shared.endBackgroundTask(backgroundTask)
     backgroundTask = .invalid
+    pauseObservation = nil
   }
 
   // MARK: Phone actions
@@ -1426,6 +1600,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
     DispatchQueue.main.sync { [self] in
       MainActor.assumeIsolated {
         phoneLive = false
+        backgroundProtection.update(engineRunning: false)
         phone?.retire()
       }
     }

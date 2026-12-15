@@ -3,8 +3,8 @@ import 'dart:async';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
-import 'package:flutter/services.dart';
 
+import '../../feel/feel.dart';
 import '../theme/motion.dart';
 
 /// Press feedback for anything tappable: settles to [AppMotion.pressScale]
@@ -165,8 +165,16 @@ class _PressableState extends State<Pressable> with SingleTickerProviderStateMix
   }
 
   void _tap() {
-    if (widget.haptic) HapticFeedback.selectionClick();
-    widget.onTap?.call();
+    final onTap = widget.onTap;
+    if (onTap == null) return;
+    // The tap, unless the handler feels it its own way.
+    widget.haptic ? Feel.unlessFelt(onTap) : onTap();
+  }
+
+  void _longPress() {
+    final onLongPress = widget.onLongPress;
+    if (onLongPress == null) return;
+    widget.haptic ? Feel.unlessFelt(onLongPress, Haptic.press) : onLongPress();
   }
 
   @override
@@ -194,7 +202,7 @@ class _PressableState extends State<Pressable> with SingleTickerProviderStateMix
       // The label stands in for the visible text instead of repeating it.
       excludeSemantics: widget.semanticLabel != null,
       onTap: enabled && widget.onTap != null ? _tap : null,
-      onLongPress: enabled ? widget.onLongPress : null,
+      onLongPress: enabled && widget.onLongPress != null ? _longPress : null,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         excludeFromSemantics: true,
@@ -205,7 +213,7 @@ class _PressableState extends State<Pressable> with SingleTickerProviderStateMix
         onLongPress: enabled && widget.onLongPress != null
             ? () {
                 _up();
-                widget.onLongPress!();
+                _longPress();
               }
             : null,
         child: child,

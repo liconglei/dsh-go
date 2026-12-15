@@ -9,7 +9,7 @@ import 'dart:typed_data';
 
 import 'package:dsh_tavern/dsh_tavern.dart';
 
-class DeferredTavern implements Tavern {
+class DeferredTavern implements Tavern, TavernSPresetPageLifecycle {
   DeferredTavern(Future<Tavern> opening) {
     _ready = opening.then((tavern) {
       _open = tavern;
@@ -102,6 +102,9 @@ class DeferredTavern implements Tavern {
       _stream((t) => t.watchChats(characterId: characterId));
 
   @override
+  Future<List<DateTime>> sentTimes(DateTime from, DateTime to) async => (await _ready).sentTimes(from, to);
+
+  @override
   Future<String> createChat(String characterId, {int greeting = 0}) async =>
       (await _ready).createChat(characterId, greeting: greeting);
 
@@ -115,6 +118,14 @@ class DeferredTavern implements Tavern {
   @override
   Future<List<TavernChatFile>> exportChat(String chatId, {String? fileName}) async =>
       (await _ready).exportChat(chatId, fileName: fileName);
+
+  @override
+  Future<List<TavernDeepSeekSession>> inspectDeepSeekExport(String zipPath) async =>
+      (await _ready).inspectDeepSeekExport(zipPath);
+
+  @override
+  Future<List<TavernDeepSeekImported>> importDeepSeekSessions(String zipPath, List<String> sessionIds) async =>
+      (await _ready).importDeepSeekSessions(zipPath, sessionIds);
 
   @override
   Future<void> deleteChat(String chatId) async => (await _ready).deleteChat(chatId);
@@ -372,8 +383,7 @@ class DeferredTavern implements Tavern {
   @override
   Stream<TavernEvent> send(String chatId, String text) => _stream((t) => t.send(chatId, text));
 
-  // Group chats (engine P2 125): the lists are copied as they are when called,
-  // before waiting for the engine.
+  // Group chats: lists are copied at call time before waiting for the engine.
 
   @override
   Future<String> createGroupChat(
@@ -480,8 +490,14 @@ class DeferredTavern implements Tavern {
   @override
   void stop(String chatId) => _open?.stop(chatId);
 
+  /// A chat's canvas document went: the open engine forgets its page state.
   @override
-  Future<void> selectSibling(String chatId, String nodeId, int index) async =>
+  void resetSPresetPage(String chatId) {
+    if (_open case final TavernSPresetPageLifecycle page) page.resetSPresetPage(chatId);
+  }
+
+  @override
+  Future<void> selectSibling(String chatId, String nodeId, [int? index]) async =>
       (await _ready).selectSibling(chatId, nodeId, index);
 
   @override
@@ -571,8 +587,7 @@ class DeferredTavern implements Tavern {
   Future<TavernTurnInspection?> inspectTurn(String chatId, {String? nodeId}) async =>
       (await _ready).inspectTurn(chatId, nodeId: nodeId);
 
-  // Stage one's tools: what the caller hands over is taken as it is at the
-  // call, before the tavern opens (STAGE1-APP-INTEGRATION §10.1).
+  // Chat tools: caller inputs are captured as-is at call time before the tavern opens.
 
   @override
   Future<TavernToolTurnSnapshot?> readToolTurn(String logicalTurnId) async =>
@@ -649,7 +664,7 @@ class DeferredTavern implements Tavern {
     _open?.configure(config);
   }
 
-  // Display regex, presets, regex scripts and lorebooks (T20, T21) -----------
+  // Display regex, presets, regex scripts and lorebooks -----------------------
 
   @override
   Future<TavernDisplayResult> displayText(
@@ -710,6 +725,12 @@ class DeferredTavern implements Tavern {
       (await _ready).presetSelection(chatId: chatId);
 
   @override
+  Future<void> updateDefaultPresetNumbers(Map<String, num> fields) {
+    final changes = Map<String, num>.of(fields);
+    return _ready.then((engine) => engine.updateDefaultPresetNumbers(changes));
+  }
+
+  @override
   Future<void> setDefaultPreset(String? presetId) async => (await _ready).setDefaultPreset(presetId);
 
   @override
@@ -717,6 +738,40 @@ class DeferredTavern implements Tavern {
 
   @override
   Future<void> deletePreset(String presetId) async => (await _ready).deletePreset(presetId);
+
+  @override
+  Future<List<TavernScriptLibraryEntry>> listGlobalScripts() async => (await _ready).listGlobalScripts();
+
+  @override
+  Stream<List<TavernScriptLibraryEntry>> watchGlobalScripts() => _stream((t) => t.watchGlobalScripts());
+
+  @override
+  Future<List<TavernScriptLibraryEntry>> importGlobalScripts(String text) async =>
+      (await _ready).importGlobalScripts(text);
+
+  @override
+  Future<TavernScriptLibraryEntry> setGlobalScriptEnabled(String id, bool enabled) async =>
+      (await _ready).setGlobalScriptEnabled(id, enabled);
+
+  @override
+  Future<void> setGlobalScriptOrder(List<String> ids, {String? folderId}) async {
+    final order = List.of(ids);
+    return (await _ready).setGlobalScriptOrder(order, folderId: folderId);
+  }
+
+  @override
+  Future<void> deleteGlobalScript(String id) async => (await _ready).deleteGlobalScript(id);
+
+  @override
+  Future<String> exportGlobalScripts({String? id}) async => (await _ready).exportGlobalScripts(id: id);
+
+  @override
+  Future<TavernChatScripts> chatScripts(String chatId, {String? characterId}) async =>
+      (await _ready).chatScripts(chatId, characterId: characterId);
+
+  @override
+  Stream<TavernChatScripts> watchChatScripts(String chatId, {String? characterId}) =>
+      _stream((t) => t.watchChatScripts(chatId, characterId: characterId));
 
   @override
   Future<List<TavernRegexScript>> listRegexScripts() async => (await _ready).listRegexScripts();
@@ -772,7 +827,7 @@ class DeferredTavern implements Tavern {
   }) async =>
       (await _ready).bindLorebooks(ids, source: source, chatId: chatId, characterId: characterId, personaId: personaId);
 
-  // Import reports (T22) -------------------------------------------------------
+  // Import reports -------------------------------------------------------------
 
   @override
   Future<TavernImportReport?> readImportReport(TavernImportKind kind, String assetId) async =>
@@ -802,8 +857,8 @@ class DeferredTavern implements Tavern {
   Future<List<TavernDirectorEvent>> readDirectorEvents(String chatId, {int limit = 50, String? beforeEventId}) async =>
       (await _ready).readDirectorEvents(chatId, limit: limit, beforeEventId: beforeEventId);
 
-  /// One bridge for as long as this tavern lives (P2 B1): calls go straight
-  /// to the engine's once it is open, and wait for it before.
+  /// One bridge for the lifetime of this tavern: calls go straight to the
+  /// engine once open, and wait for it beforehand.
   @override
   late final TavernScriptBridge scripts = _DeferredScripts(this);
 
@@ -826,7 +881,7 @@ class DeferredTavern implements Tavern {
 /// here and the call waits for the engine. The latest host reaches the
 /// engine when it opens. Until then nothing is claimed: no methods, no
 /// scopes.
-class _DeferredScripts implements TavernScriptBridge {
+class _DeferredScripts implements TavernScriptBridge, TavernHelperGenerationControl {
   _DeferredScripts(this._tavern) {
     unawaited(
       _tavern._ready.then((t) {
@@ -988,6 +1043,36 @@ class _DeferredScripts implements TavernScriptBridge {
   @override
   bool stopGenerationById(String generationId) => _tavern._open?.scripts.stopGenerationById(generationId) ?? false;
 
+  // 酒馆助手's generations, shared by every page of the engine; none before
+  // it opens.
+  TavernHelperGenerationControl? get _control => switch (_tavern._open?.scripts) {
+    final TavernHelperGenerationControl c => c,
+    _ => null,
+  };
+
+  @override
+  TavernHelperGenerationControlState get helperGenerationState =>
+      _control?.helperGenerationState ??
+      TavernHelperGenerationControlState(activeIds: const [], nonSilentIds: const []);
+
+  @override
+  Stream<TavernHelperGenerationControlState> watchHelperGenerations() => Stream.fromFuture(_tavern._ready).asyncExpand(
+    (t) => switch (t.scripts) {
+      final TavernHelperGenerationControl c => c.watchHelperGenerations(),
+      _ => const Stream.empty(),
+    },
+  );
+
+  @override
+  Future<bool> stopHelperGenerationById(String generationId) async =>
+      await _control?.stopHelperGenerationById(generationId) ?? false;
+
+  @override
+  Future<bool> stopAllHelperGenerations() async => await _control?.stopAllHelperGenerations() ?? true;
+
+  @override
+  Future<int> stopNonSilentHelperGenerations() async => await _control?.stopNonSilentHelperGenerations() ?? 0;
+
   @override
   Future<List<TavernScriptRegex>> getTavernRegexes(String contextId, TavernScriptRegexQuery query) =>
       _call((b) => b.getTavernRegexes(contextId, query));
@@ -1076,6 +1161,93 @@ class _DeferredScripts implements TavernScriptBridge {
     }
     return _call((b) => b.replaceCharacterData(contextId, characterId, held, expectedVersion: expectedVersion));
   }
+
+  @override
+  Future<TavernMvuInitialization> setMvuEnabled(String contextId, bool enabled) =>
+      _call((b) => b.setMvuEnabled(contextId, enabled));
+
+  @override
+  Future<TavernMvuParseResult> parseMvuMessage(String contextId, String message, TavernJsonObject previousData) =>
+      _call((b) => b.parseMvuMessage(contextId, message, previousData));
+
+  @override
+  Future<TavernScriptCharacterAvatarSnapshot> readCharacterAvatar(String contextId, String characterId) =>
+      _call((b) => b.readCharacterAvatar(contextId, characterId));
+
+  @override
+  Future<TavernScriptCharacterAvatarSnapshot> replaceCharacterAvatar(
+    String contextId,
+    String characterId,
+    Uint8List bytes, {
+    required String expectedVersion,
+  }) => _call((b) => b.replaceCharacterAvatar(contextId, characterId, bytes, expectedVersion: expectedVersion));
+
+  @override
+  Future<TavernScriptWorldInfoSettingsSnapshot> updateWorldInfoSettings(
+    String contextId,
+    TavernJsonObject patch, {
+    String? expectedVersion,
+  }) => _call((b) => b.updateWorldInfoSettings(contextId, patch, expectedVersion: expectedVersion));
+
+  @override
+  Future<TavernScriptButtonsSnapshot> replaceScriptButtons(
+    String contextId,
+    List<TavernScriptButton> buttons, {
+    String? expectedVersion,
+  }) => _call((b) => b.replaceScriptButtons(contextId, buttons, expectedVersion: expectedVersion));
+
+  @override
+  Future<TavernScriptBookDirectorySnapshot> getBookDirectory(String contextId) =>
+      _call((b) => b.getBookDirectory(contextId));
+
+  @override
+  Future<TavernScriptBookRef> resolveBook(String contextId, String nameOrHandle) =>
+      _call((b) => b.resolveBook(contextId, nameOrHandle));
+
+  @override
+  Future<TavernScriptBookSnapshot> createBook(String contextId, String name, TavernJsonObject raw) =>
+      _call((b) => b.createBook(contextId, name, raw));
+
+  @override
+  Future<void> deleteBook(String contextId, TavernScriptBookRef ref, {required String expectedVersion}) =>
+      _call((b) => b.deleteBook(contextId, ref, expectedVersion: expectedVersion));
+
+  @override
+  Future<TavernScriptBookBindingsSnapshot> readBookBindings(String contextId, TavernScriptBookBindingsTarget target) =>
+      _call((b) => b.readBookBindings(contextId, target));
+
+  @override
+  Future<TavernScriptBookBindingsSnapshot> updateBookBindings(
+    String contextId,
+    TavernScriptBookBindingsEdit edit, {
+    required String expectedVersion,
+  }) => _call((b) => b.updateBookBindings(contextId, edit, expectedVersion: expectedVersion));
+
+  @override
+  Future<TavernScriptPresetSnapshot> readPreset(String contextId, TavernScriptPresetRef ref) =>
+      _call((b) => b.readPreset(contextId, ref));
+
+  @override
+  Future<TavernScriptPresetSnapshot> replacePreset(
+    String contextId,
+    TavernScriptPresetRef ref,
+    TavernJsonObject raw, {
+    required String expectedVersion,
+  }) => _call((b) => b.replacePreset(contextId, ref, raw, expectedVersion: expectedVersion));
+
+  @override
+  Future<TavernScriptRegexWriteSnapshot> readTavernRegexesForWrite(
+    String contextId,
+    TavernScriptRegexWriteTarget target,
+  ) => _call((b) => b.readTavernRegexesForWrite(contextId, target));
+
+  @override
+  Future<TavernScriptRegexWriteSnapshot> replaceTavernRegexes(
+    String contextId,
+    TavernScriptRegexWriteTarget target,
+    List<TavernScriptRegexWriteItem> items, {
+    required String expectedVersion,
+  }) => _call((b) => b.replaceTavernRegexes(contextId, target, items, expectedVersion: expectedVersion));
 
   @override
   Future<List<TavernScriptBookBinding>> getContextBooks(String contextId) => _call((b) => b.getContextBooks(contextId));

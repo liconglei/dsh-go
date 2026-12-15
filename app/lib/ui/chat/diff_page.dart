@@ -2,11 +2,13 @@
 // (layer 3 of the run information): file chips, swipe between files, a
 // unified diff with line-number gutters, wrap toggle and copy patch.
 
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../common/side_insets.dart';
 import '../shell/page_frame.dart';
@@ -44,6 +46,7 @@ class _ChangeDiffPageState extends State<ChangeDiffPage> {
   late int _index = widget.initialIndex.clamp(0, widget.files.length - 1);
   bool _wrap = _wrapPreference;
   final _chipKeys = <int, GlobalKey>{};
+  bool _selecting = false;
 
   @override
   void dispose() {
@@ -53,10 +56,21 @@ class _ChangeDiffPageState extends State<ChangeDiffPage> {
 
   void _select(int index) {
     if (index == _index) return;
-    _pages.animateToPage(index, duration: AppMotion.of(context, AppMotion.standard), curve: AppMotion.std);
+    // A scroll can't animate over zero (reduced motion): it jumps.
+    final duration = AppMotion.of(context, AppMotion.standard);
+    if (duration == Duration.zero) {
+      _selecting = true;
+      _pages.jumpToPage(index);
+      _selecting = false;
+    } else {
+      // A chip tap felt its own; the pages it passes don't tick again.
+      _selecting = true;
+      unawaited(_pages.animateToPage(index, duration: duration, curve: AppMotion.std).whenComplete(() => _selecting = false));
+    }
   }
 
   void _onPage(int index) {
+    if (!_selecting) Feel.tick();
     setState(() => _index = index);
     final chip = _chipKeys[index]?.currentContext;
     if (chip != null) {
@@ -72,7 +86,7 @@ class _ChangeDiffPageState extends State<ChangeDiffPage> {
   Future<void> _copyPatch() async {
     final l10n = context.l10n;
     final messenger = ScaffoldMessenger.maybeOf(context);
-    HapticFeedback.lightImpact();
+    Feel.tap();
     await Clipboard.setData(ClipboardData(text: widget.files[_index].patch));
     messenger?.showBriefNotice(l10n.activityDiffCopied);
   }

@@ -5,7 +5,8 @@ import { resolveDshHome } from '@deepseek-ai/dsh-home-paths';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { Config, catalogModel, runtimeSnapshot } from './config.js';
 import { generateMedia, mediaMeta, readReferences, validateReferencePins } from './media-engine.js';
-import { admitGeneration, recoverAdmission } from './budget.js';
+import { admitGeneration, budgetFailure, recoverAdmission } from './budget.js';
+import { createBudgetLedger } from './budget-ledger.js';
 import { GENERATION_HEADER_INSTRUCTIONS } from './header.js';
 import { MediaError, checkAbort, safeFailure } from './errors.js';
 
@@ -295,10 +296,11 @@ export function installMedia(ctx, config, { generate, admit = admitGeneration, e
               },
             };
             if (production) {
-              context.referencePins = [];
-              context.referenceSources = await readReferences(selected.request.refs, { ...context, captureReference: pin => context.referencePins.push(pin) });
+              const pins = [];
+              const sources = await readReferences(selected.request.refs, { ...context, captureReference: pin => pins.push(pin) });
+              context.references = { pins, sources };
               context.admission = admission = await admit(selected.request, context);
-              await validateReferencePins(context.referencePins);
+              await validateReferencePins(pins);
             }
             checkAbort(signal);
             if (!background) return validateResult(await generate(selected.request, context));
@@ -344,6 +346,7 @@ export function installMedia(ctx, config, { generate, admit = admitGeneration, e
   }
   function resultCapability() {
     const tool = defineTool({ name: 'get_media_result', description: '读取本会话媒体后台任务的最终文件与卡片；不会重新生成或再次收费。',
+      host: 'independent',
       parameters: { job_id: { type: 'string', required: true } }, output,
       isConcurrencySafe: () => true,
       execute(args, exec) {
@@ -385,7 +388,7 @@ export function installMedia(ctx, config, { generate, admit = admitGeneration, e
           }, snapshot, services, 'generate_video');
           // A catalog upgrade may change the provider payload; do not silently resume with a new identity.
           if (JSON.stringify(selected.request) !== JSON.stringify(saved.request)) throw new MediaError('permission');
-          checkAbort(exec.signal);
+          checkAbort(exec.signal); checkAbort(signal);
           if (saved.completed) return validateResult(saved.completed);
           context.admission = saved.admission;
           context.resumeTaskId = saved.providerTaskId;
@@ -475,6 +478,11 @@ export function installMedia(ctx, config, { generate, admit = admitGeneration, e
 }
 
 export async function apply(ctx, config) {
+  // The single-Host startup contract excludes live producers; refreshes do not.
+  try {
+    await createBudgetLedger(join(resolveDshHome(config.dshHome), 'media', 'dsh-media', 'budget')).releaseReserved();
+  } catch (error) { throw budgetFailure(error); }
+  ctx.fiber.assertActive();
   const installed = installMedia(ctx, config);
   await installed.ready;
 }

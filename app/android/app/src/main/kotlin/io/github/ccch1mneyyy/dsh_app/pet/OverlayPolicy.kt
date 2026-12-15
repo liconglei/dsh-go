@@ -93,9 +93,26 @@ data class PetHost(val ref: String, val label: String, val current: Boolean)
 
 /** The long-press menu's rows (docs/design/pets.md §2.7): shortcuts only where they apply. */
 enum class PetMenuItem {
-    ASK, NEW_CHAT, SCREENSHOT, STOP, SWITCH_HOST, SNOOZE, SETTINGS;
+    ASK, NEW_CHAT, SCREENSHOT, STOP, SWITCH_HOST, SNOOZE, SETTINGS,
+
+    /** Hers in 「一直在」: her room, stop or start looking at the screen, tuck to the edge, away for an hour. */
+    ROOM, UNWATCH, WATCH, TUCK, HIDE_HOUR;
 
     companion object {
+        /**
+         * While she is resident the floating body is her, so the menu is hers: a word, her room,
+         * what she is doing for you right now, and ways out of the way. [watching]: screen
+         * watching is on; [tuck]: her own float is out (the pixel fallback has nothing to tuck).
+         */
+        fun companion(push: PetPush?, watching: Boolean, tuck: Boolean): List<PetMenuItem> = buildList {
+            add(ASK)
+            add(ROOM)
+            add(if (watching) UNWATCH else WATCH)
+            if (push?.canStop == true) add(STOP)
+            if (tuck) add(TUCK)
+            add(HIDE_HOUR)
+        }
+
         /** [screenshots]: whether this Android can take one (the accessibility screenshot, Android 11+). */
         fun of(push: PetPush?, screenshots: Boolean): List<PetMenuItem> = buildList {
             add(ASK)
@@ -150,6 +167,11 @@ data class PetPush(
     val canStop: Boolean = false,
     /** The hosts 切换主机 offers; empty with only one. */
     val hosts: List<PetHost> = emptyList(),
+    /** 「闲着时变淡」: off, she stays whole and lit however long nothing goes on. */
+    val fade: Boolean = true,
+    /** The app's 声音 / 触感 switches: what her result bubble may add when it stands in for the notification. */
+    val alertSound: Boolean = true,
+    val alertHaptics: Boolean = true,
 ) {
     /** Idle and asleep play a still frame with an occasional action; the rest plays at full speed. */
     val calm: Boolean get() = state == PetPack.IDLE || state == SLEEPING || state == ROAM
@@ -214,6 +236,9 @@ data class PetPush(
                     val ref = (h["ref"] as? String)?.takeIf { it.length <= 2_000 } ?: return@mapNotNull null
                     PetHost(ref, clean(h["label"] as? String, MAX_TITLE) ?: return@mapNotNull null, h["current"] == true)
                 },
+                fade = m["fade"] != false,
+                alertSound = m["alertSound"] != false,
+                alertHaptics = m["alertHaptics"] != false,
             )
         }
 
@@ -222,8 +247,17 @@ data class PetPush(
         private const val MAX_BUBBLE_MS = 60_000L
 
         /** Trimmed, whitespace folded, cut to [max] code points with an ellipsis; blank → null. */
-        fun clean(s: String?, max: Int): String? {
-            val t = s?.trim()?.replace(Regex("\\s+"), " ")?.takeIf { it.isNotEmpty() } ?: return null
+        fun clean(s: String?, max: Int): String? = cut(s?.trim()?.replace(Regex("\\s+"), " "), max)
+
+        /** As [clean], but a chat message keeps its line breaks (at most one blank line between). */
+        fun cleanLines(s: String?, max: Int): String? = cut(
+            s?.replace(Regex("\\r\\n?"), "\n")?.replace(Regex("[ \\t\\x0B\\f]*\\n[ \\t\\x0B\\f]*"), "\n")
+                ?.replace(Regex("\\n{3,}"), "\n\n")?.replace(Regex("[ \\t\\x0B\\f]+"), " ")?.trim(),
+            max,
+        )
+
+        private fun cut(t: String?, max: Int): String? {
+            if (t.isNullOrEmpty()) return null
             if (t.codePointCount(0, t.length) <= max) return t
             return t.substring(0, t.offsetByCodePoints(0, max - 1)) + "…"
         }
@@ -232,7 +266,9 @@ data class PetPush(
 
 /**
  * The bubble Dart says is up, minus the ones already dealt with: tapped away here, or pushed
- * while the app was on screen (the chat page's pet said it there).
+ * while the app was on screen (the chat page's pet said it there). Out of the app a result
+ * (「做完了」「出错了」) stays [RESULT_HOLD_MS] at least, after Dart has moved on: the person may
+ * not have been looking at the screen in the few seconds the chat page gives it.
  */
 class BubbleSlot {
     private val done = object : LinkedHashMap<String, Unit>() {
@@ -241,9 +277,10 @@ class BubbleSlot {
     private var current: PetBubble? = null
 
     /** The bubble of the latest push; [inApp] marks it said already. Returns true for a new bubble. */
-    fun set(b: PetBubble?, inApp: Boolean): Boolean {
+    fun set(b: PetBubble?, inApp: Boolean, now: Long): Boolean {
+        val held = current?.takeIf { !inApp && it.kind in RESULTS && now < it.untilMs }
         if (b == null || done.containsKey(b.id)) {
-            current = null
+            current = held
             return false
         }
         if (inApp) {
@@ -252,7 +289,12 @@ class BubbleSlot {
             return false
         }
         val fresh = current?.id != b.id
-        current = b
+        current = when {
+            b.kind in RESULTS && fresh -> b.copy(untilMs = maxOf(b.untilMs, now + RESULT_HOLD_MS))
+            // The same result pushed again (merged, retitled) keeps the time it was given here.
+            b.kind in RESULTS && held != null -> b.copy(untilMs = maxOf(b.untilMs, held.untilMs))
+            else -> b
+        }
         return fresh
     }
 
@@ -265,6 +307,12 @@ class BubbleSlot {
     fun dismiss() {
         current?.let { done[it.id] = Unit }
         current = null
+    }
+
+    companion object {
+        /** What the chat notifications call results: the ones [ResultSilence] quiets while she says them. */
+        val RESULTS = setOf("done", "failed")
+        const val RESULT_HOLD_MS = 15_000L
     }
 }
 
@@ -316,7 +364,8 @@ internal class PetTaps(private val timeoutMs: Long, private val slop: Float) {
  * - pauses with the screen off or locked;
  * - collapses [IDLE_COLLAPSE_MS] after the last thing going on (not with 「一直显示」);
  * - stays lit while active; after activity ends, dims after [DIM_AFTER_MS] idle unless a touch
- *   or a new call for attention restarts the wait: whole where it docks, at [DIM_ALPHA], animation paused;
+ *   or a new call for attention restarts the wait: whole where it docks, at [DIM_ALPHA], still
+ *   moving now and then; never with 「闲着时变淡」 off ([PetPush.fade]);
  * - neither collapses nor dims while 问一句 is open ([holding]);
  * - keeps the process up with its own foreground service only when it is out and DshService is
  *   not running (remote hosts only).
@@ -354,13 +403,24 @@ class OverlayMachine {
     val bubbles = BubbleSlot()
     private var wasShown = false
 
+    /** A new result bubble out of the app, not yet rung for ([takeAlert]). */
+    private var alertDue: PetBubble? = null
+
+    /** Results already rung for (or left to their notification): one brought back after a request doesn't ring again. */
+    private val rung = object : LinkedHashMap<String, Unit>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Unit>?) = size > 64
+    }
+
     fun onPush(p: PetPush, now: Long) {
         val prev = last
         last = p
         if (prev?.active == true && !p.active) lastCallAt = now
-        if (bubbles.set(p.bubble, inApp = appForeground)) {
+        // 安静模式 just turned on: a result held past Dart's time goes with the rest.
+        if (p.quiet) bubbles.dismiss()
+        if (bubbles.set(p.bubble, inApp = appForeground, now = now)) {
             lastCallAt = now
             lastActiveAt = now
+            alertDue = p.bubble?.takeIf { it.kind in BubbleSlot.RESULTS && rung.put(it.id, Unit) == null }
         }
         if (p.calling && prev?.state != p.state) lastCallAt = now
         if (!appForeground && p.active) lastActiveAt = now
@@ -372,6 +432,7 @@ class OverlayMachine {
         lastActiveAt = 0L
         lastCallAt = 0L
         wasShown = false
+        alertDue = null
         bubbles.dismiss()
     }
 
@@ -381,6 +442,7 @@ class OverlayMachine {
         if (foreground) {
             // Back in the app: what happened out there has been seen; leaving again starts clean.
             lastActiveAt = 0L
+            alertDue = null
             bubbles.dismiss()
         } else if (last?.active == true) {
             lastActiveAt = now
@@ -393,7 +455,20 @@ class OverlayMachine {
         if (!appForeground) lastActiveAt = now
     }
 
+    /** Her line just left: the dim wait starts now, so she isn't dimmed the moment it ends. */
+    fun lineEnded(now: Long) { lastCallAt = now }
+
     fun snoozed(now: Long) = now < snoozedUntil
+
+    /**
+     * The result bubble to ring for, once, while it is still the one up: its kind. Read where the
+     * bubble is shown; whatever kept it from showing (hidden, a phone task) let the notification ring instead.
+     */
+    fun takeAlert(now: Long): String? {
+        val due = alertDue ?: return null
+        alertDue = null
+        return due.kind.takeIf { bubbles.current(now)?.id == due.id }
+    }
 
     fun decide(now: Long): Decision {
         val d = rule(now)
@@ -404,7 +479,7 @@ class OverlayMachine {
     }
 
     private fun withDim(d: Decision, now: Long): Decision {
-        if (last?.active == true || d.bubble != null || holding) return d
+        if (last?.active == true || last?.fade == false || d.bubble != null || holding) return d
         val dimAt = lastCallAt + DIM_AFTER_MS
         if (now >= dimAt) return d.copy(dimmed = true)
         return d.copy(wakeAt = listOfNotNull(d.wakeAt, dimAt).minOrNull())
@@ -428,7 +503,7 @@ class OverlayMachine {
 
         val wakeAt = listOfNotNull(
             bubble?.untilMs,
-            if (!alwaysShow && !push.active && lastActiveAt > 0) lastActiveAt + IDLE_COLLAPSE_MS else null,
+            if (!alwaysShow && !push.active && recent) lastActiveAt + IDLE_COLLAPSE_MS else null,
         ).minOrNull()
         if (phoneTask) return hidden("phone task", keepAlive = true, wakeAt = wakeAt)
         if (!interactive) return Decision(Visibility.PAUSED, false, !dshService, bubble, wakeAt, "screen off")

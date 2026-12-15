@@ -85,12 +85,47 @@ object EdgeSnap {
     }
 
     /**
+     * Where her float's window ([w]×[h], already cropped to what she draws) docks: [inset] from
+     * the side, so she leans on it rather than standing a viewport's width away; the height as
+     * [position] gives it. [tucked]: half of her past that side, to take less of the screen.
+     */
+    fun hug(dock: Dock, w: Int, h: Int, area: SafeArea, margin: Int, inset: Int, tucked: Boolean): WindowPos {
+        val inner = area.left
+        val outer = area.screenW - area.right
+        val x = when {
+            tucked && dock.side == Side.LEFT -> inner - w / 2
+            tucked -> outer - (w - w / 2)
+            dock.side == Side.LEFT -> inner + inset
+            else -> outer - inset - w
+        }
+        return WindowPos(x, position(dock, w, h, area, margin).y)
+    }
+
+    /**
      * Where the rest frame docks for [dock] when the window may take any frame in [reach] there
      * (around the rest origin, [PetFrames.reach]): all of it inside the margins, so a grown frame
      * never has to move the pet. With reach = the rest frame, [position] as it always was.
      */
     fun position(dock: Dock, reach: FramePx, area: SafeArea, margin: Int): WindowPos =
         PetFrames.restOf(position(dock, reach.width, reach.height, area, margin), reach)
+
+    /**
+     * The pixel pet tucked at [dock]: its rest frame ([restW] wide) half past the side, at the
+     * height [position] gives it. Frames that reach past rest only stick out further off screen.
+     */
+    fun tucked(dock: Dock, restW: Int, reach: FramePx, area: SafeArea, margin: Int): WindowPos {
+        val x = if (dock.side == Side.LEFT) area.left - restW / 2 else area.screenW - area.right - (restW - restW / 2)
+        return WindowPos(x, position(dock, reach, area, margin).y)
+    }
+
+    /** Where a tucked window at [at] ([w] wide) leans out to while she peeks round the edge. */
+    fun peek(at: WindowPos, side: Side, w: Int): WindowPos {
+        val out = (w * PEEK_SHARE).roundToInt()
+        return WindowPos(if (side == Side.LEFT) at.x + out else at.x - out, at.y)
+    }
+
+    /** How much more of her shows while she peeks, of her width (half shows tucked). */
+    const val PEEK_SHARE = 0.22f
 
     /**
      * The dock for a rest frame ([restW] wide) released at [rest]: the side by the rest frame, as

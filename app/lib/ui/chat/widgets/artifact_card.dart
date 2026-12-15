@@ -8,9 +8,9 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../feel/feel.dart';
 import '../../../l10n/l10n.dart';
 import '../../../state/android_features.dart';
 import '../../../state/artifact_files.dart';
@@ -70,7 +70,7 @@ class _ArtifactCardState extends State<ArtifactCard> {
         : l10n.chatGeneratedFiles(files.length);
 
     ArtifactTile tile(Artifact file) =>
-        ArtifactTile(key: ValueKey(file.path), sessionId: widget.sessionId, artifact: file);
+        ArtifactTile(key: ValueKey(file.path), sessionId: widget.sessionId, artifact: file.withImageSnapshot());
 
     return ChatCard(
       icon: widget.group.delivered ? AppIcons.artifacts : AppIcons.generating,
@@ -90,7 +90,10 @@ class _ArtifactCardState extends State<ArtifactCard> {
             icon: AppIcons.expand,
             expanded: _expanded,
             semanticsLabel: _expanded ? l10n.chatCollapseFileList : l10n.chatExpandAllFiles(files.length),
-            onTap: () => setState(() => _expanded = !_expanded),
+            onTap: () {
+              Feel.tick();
+              setState(() => _expanded = !_expanded);
+            },
             iconTurns: _expanded ? 0.5 : 0,
           ),
         ] else
@@ -166,6 +169,8 @@ class _ArtifactTileState extends ConsumerState<ArtifactTile> {
       if (note == null) {
         setState(() => _busy = null);
       } else {
+        // Saved, after its progress ring: landed. Opening is just a hand-off.
+        if (busy == _Busy.saving) Feel.finished();
         _report(note);
       }
     } catch (e) {
@@ -204,7 +209,7 @@ class _ArtifactTileState extends ConsumerState<ArtifactTile> {
   void _tap() {
     final files = ref.read(artifactFilesProvider);
     if (artifactPreviewable(_artifact, officeToPdf: files.canConvertOffice)) {
-      Navigator.of(context).push(ArtifactPreviewPage.route(sessionId: widget.sessionId, artifact: _artifact));
+      unawaited(openPreview(context, ArtifactPreviewPage(sessionId: widget.sessionId, artifact: _artifact)));
     } else {
       _open();
     }
@@ -274,8 +279,10 @@ class _ArtifactTileState extends ConsumerState<ArtifactTile> {
       label: l10n.chatArtifactSemantics(artifact.name, artifact.description ?? artifact.typeLabel),
       hint: artifactPreviewable(artifact, officeToPdf: office) ? l10n.chatPreview : l10n.chatOpenInPhoneApp,
       child: InkWell(
-        onTap: busy ? null : _tap,
-        onLongPress: busy ? null : _menu,
+        onTap: busy ? null : feelTap(_tap),
+        onLongPress: busy ? null : feelPress(_menu),
+        // The long press is felt above; InkWell's own would buzz a second time.
+        enableFeedback: busy,
         child: Padding(
           // 右 6:⋯ 的 40 点按格里图标居中,字形右缘正好落在 16。
           padding: EdgeInsets.fromLTRB(widget.dense ? 12 : 16, 8, 6, 8),
@@ -352,7 +359,9 @@ class ArtifactThumb extends ConsumerWidget {
     final theme = Theme.of(context);
     final dark = theme.brightness == Brightness.dark;
     final image = artifact.kind == ArtifactKind.image
-        ? ref.watch(artifactThumbnailProvider((sessionId, artifact.path))).value
+        ? artifact.snapshotImage
+              ? ref.watch(turnArtifactThumbnailProvider((sessionId, artifact.path, artifact.turn))).value
+              : ref.watch(artifactThumbnailProvider((sessionId, artifact.path))).value
         : null;
     final border = BorderSide(color: theme.colorScheme.outlineVariant.withValues(alpha: 0.6), width: 0.5);
     if (image != null) {
@@ -524,8 +533,9 @@ Future<ArtifactAction?> showArtifactMenu(
   final l10n = context.l10n;
   final harmony = ProviderScope.containerOf(context, listen: false).read(operatingSystemProvider) == 'ohos';
   // HarmonyOS has no /sdcard: a path that reads like one isn't in this phone's Downloads.
-  final inDownloads = !harmony && artifact.inPhoneDownloads;
-  HapticFeedback.selectionClick();
+  // A turn snapshot can differ from the current file at its original path.
+  final inDownloads = !harmony && !artifact.snapshotImage && artifact.inPhoneDownloads;
+  Feel.tick();
   return showAppSheet<ArtifactAction>(
     context,
     isScrollControlled: true,

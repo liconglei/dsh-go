@@ -21,11 +21,22 @@ import android.os.PowerManager
 import io.github.ccch1mneyyy.dsh_app.MainActivity
 import io.github.ccch1mneyyy.dsh_app.R
 import io.github.ccch1mneyyy.dsh_app.phone.PhoneControl
+import io.github.ccch1mneyyy.dsh_app.phone.PhoneNotificationMarker
 
 /** Foreground service that keeps the local DSH process alive in the background. */
 class DshService : Service() {
 
+    private val protection by lazy { AndroidBackgroundProtection.get(this) }
+    private val main = Handler(Looper.getMainLooper())
+    private var locationForeground = false
     private var wakeLock: PowerManager.WakeLock? = null
+    private val wakeLockGate = DemandWakeLock(
+        idleGraceMs = IDLE_WAKELOCK_GRACE_MS,
+        acquire = ::acquireWakeLock,
+        release = ::releaseWakeLock,
+        schedule = { delay, task -> main.postDelayed(task, delay) },
+        cancel = { task -> main.removeCallbacks(task) },
+    )
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var networkWatch: NetworkAccess.Watch? = null
     private var installSink: RuntimeController.EventSink? = null
@@ -37,7 +48,9 @@ class DshService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val controller = RuntimeController.get(this)
         when (intent?.action) {
-            ACTION_INSTALL -> {
+            ACTION_INSTALL -> if (!controller.rootMaintenanceBlocksRuntime()) {
+                protection.detach(this)
+                controller.clearServiceRecovery()
                 // First unpack or an upgrade: keep the process (and the CPU) up until it is done.
                 ensureChannel(this)
                 installUpgrade = intent.getBooleanExtra("upgrade", false)
@@ -45,7 +58,8 @@ class DshService : Service() {
                 // The last unpack's "ready" / "stopped" is old news now.
                 (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(INSTALL_ALERT_ID)
                 foreground(buildInstallNotification(this, installUpgrade, installPercent))
-                acquireWakeLock()
+                activeService = this
+                wakeLockGate.update(true)
                 if (installSink == null) {
                     val sink = RuntimeController.EventSink { event ->
                         if (event["type"] == "progress") {
@@ -68,7 +82,10 @@ class DshService : Service() {
                 installSink = null
                 if (controller.phase != RuntimeController.Phase.STARTING && controller.phase != RuntimeController.Phase.RUNNING) {
                     running = false
+                    wakeLockGate.releaseNow()
                     stopForegroundCompat()
+                } else {
+                    syncWakeLock()
                 }
                 postInstallAlert(this, intent.getBooleanExtra(EXTRA_INSTALL_OK, true))
             }
@@ -78,33 +95,62 @@ class DshService : Service() {
                 // l10n:keep agent stop reason
                 if (taskId != null) PhoneControl.get(this).stopShownTask("用户在通知里停止", taskId)
             }
+            ACTION_PHONE_PAUSE -> {
+                // 暂停 / 继续 on the live activity (the phone's own island): only the task it was shown for.
+                val taskId = intent.data?.takeIf { it.scheme == PHONE_TASK_SCHEME }?.schemeSpecificPart?.toLongOrNull()
+                if (taskId != null) PhoneControl.get(this).pauseTask(taskId, intent.getBooleanExtra(EXTRA_PAUSE, true))
+            }
+            ACTION_PHONE_BACK -> {
+                // A tap on the live activity: back to the chat, as the floating bar's 回到 DSH Go — a task on
+                // the person's own screen pauses first, or it would go on tapping in DSH Go itself.
+                val taskId = intent.data?.takeIf { it.scheme == PHONE_TASK_SCHEME }?.schemeSpecificPart?.toLongOrNull()
+                if (taskId != null) {
+                    val control = PhoneControl.get(this)
+                    val live = control.liveTask()?.takeIf { it.id == taskId }
+                    if (live != null && !live.paused && control.background.previewTarget(taskId) == null) control.pauseTask(taskId, true)
+                    control.reopen(control.taskSession(taskId), null)
+                }
+            }
             ACTION_STOP -> {
                 if (controller.phase != RuntimeController.Phase.INSTALLING) {
                     val expected = if (intent.hasExtra(EXTRA_STOP_GENERATION))
                         intent.getIntExtra(EXTRA_STOP_GENERATION, -1) else null
-                    if (controller.stopProcess(expected)) {
+                    if (controller.stopProcess(expected, intent.getStringExtra(EXTRA_STOP_OWNER))) {
+                        protection.detach(this)
                         running = false
+                        wakeLockGate.releaseNow()
                         stopForegroundCompat()
                     }
                 }
             }
-            else -> {
+            ACTION_START, null -> if (controller.prepareServiceStart(recreated = intent == null)) {
                 ensureChannel(this)
                 val notification = buildNotification(this, controller)
                 foreground(notification)
+                activeService = this
                 running = true
-                acquireWakeLock()
+                protection.attach(this)
+                wakeLockGate.update(true)
                 registerNetworkCallback(controller)
                 logBackgroundPolicy(controller)
-                controller.startProcess()
+                if (!controller.startProcess()) {
+                    protection.detach(this)
+                    running = false
+                    wakeLockGate.releaseNow()
+                    stopForegroundCompat()
+                } else {
+                    syncWakeLock()
+                }
             }
         }
         // A newer accepted command may still be waiting for onStartCommand, including a no-op stop.
         if (!running && installSink == null) stopSelf(startId)
-        return START_NOT_STICKY
+        return if (running && installSink == null && controller.canRecreateService()) START_STICKY else START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        if (activeService === this) activeService = null
+        protection.detach(this)
         running = false
         installSink?.let { RuntimeController.get(this).removeSink(it) }
         installSink = null
@@ -115,18 +161,27 @@ class DshService : Service() {
             runCatching { cm.unregisterNetworkCallback(callback) }
         }
         networkCallback = null
-        wakeLock?.let { if (it.isHeld) it.release() }
-        wakeLock = null
+        wakeLockGate.releaseNow()
+        releaseWakeLock()
         super.onDestroy()
     }
 
-    private fun foreground(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
+    private fun foreground(notification: Notification, location: Boolean = locationForeground) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             startForeground(NOTIFICATION_ID, notification)
+            return
         }
+        val baseType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        } else ServiceInfo.FOREGROUND_SERVICE_TYPE_NONE
+        val locationType = if (location) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0
+        startForeground(NOTIFICATION_ID, notification, baseType or locationType)
     }
+
+    internal fun setLocationForeground(enabled: Boolean): Boolean = runCatching {
+        foreground(buildNotification(this, RuntimeController.get(this)), location = enabled)
+        locationForeground = enabled
+    }.isSuccess
 
     private fun registerNetworkCallback(controller: RuntimeController) {
         if (networkCallback != null) return
@@ -165,13 +220,41 @@ class DshService : Service() {
         controller.note(line)
     }
 
-    private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "dsh-app:runtime").apply {
-            setReferenceCounted(false)
-            acquire()
+    internal fun syncWakeLock() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post { syncWakeLock() }
+            return
         }
+        if (!running && installSink == null) {
+            wakeLockGate.releaseNow()
+            return
+        }
+        val needed = dshServiceNeedsWakeLock(
+            installing = installSink != null,
+            phase = RuntimeController.peekPhase(),
+            turnRunning = AndroidBackgroundProtection.peek()?.isTurnRunning == true,
+            phoneTaskActive = PhoneControl.peek()?.hasActiveTask() == true,
+            voiceDownloadActive = voiceLine != null,
+            protectionEnabled = AndroidBackgroundProtection.peek()?.isProtectionEnabled == true,
+        )
+        wakeLockGate.update(needed)
+    }
+
+    private fun acquireWakeLock(): Boolean {
+        if (wakeLock?.isHeld == true) return true
+        return runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "dsh-app:runtime").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+            wakeLock?.isHeld == true
+        }.getOrDefault(false)
+    }
+
+    private fun releaseWakeLock() {
+        wakeLock?.let { if (it.isHeld) it.release() }
+        wakeLock = null
     }
 
     private fun stopForegroundCompat() {
@@ -185,13 +268,25 @@ class DshService : Service() {
         const val ACTION_START = "io.github.ccch1mneyyy.dsh_app.START"
         const val ACTION_STOP = "io.github.ccch1mneyyy.dsh_app.STOP"
         const val ACTION_PHONE_STOP = "io.github.ccch1mneyyy.dsh_app.PHONE_STOP"
+        const val ACTION_PHONE_PAUSE = "io.github.ccch1mneyyy.dsh_app.PHONE_PAUSE"
+        const val ACTION_PHONE_BACK = "io.github.ccch1mneyyy.dsh_app.PHONE_BACK"
         private const val PHONE_TASK_SCHEME = "dsh-phone-task"
+        private const val EXTRA_PAUSE = "pause"
         private const val EXTRA_STOP_GENERATION = "stopGeneration"
+        private const val EXTRA_STOP_OWNER = "stopOwner"
 
         /** 停止操作 for exactly [taskId]. The id is the intent's data, so every task gets its own
          * PendingIntent: a newer task's button never rewrites the one still on screen. */
         fun phoneStopIntent(context: Context, taskId: Long): Intent = Intent(context, DshService::class.java)
             .setAction(ACTION_PHONE_STOP).setData(Uri.fromParts(PHONE_TASK_SCHEME, taskId.toString(), null))
+
+        /** 暂停 ([pause]) or 继续 for exactly [taskId], from the live activity. */
+        fun phonePauseIntent(context: Context, taskId: Long, pause: Boolean): Intent = Intent(context, DshService::class.java)
+            .setAction(ACTION_PHONE_PAUSE).setData(Uri.fromParts(PHONE_TASK_SCHEME, taskId.toString(), null)).putExtra(EXTRA_PAUSE, pause)
+
+        /** A tap on the live activity for [taskId]: back to its chat, the task paused first when it is on the person's screen. */
+        fun phoneBackIntent(context: Context, taskId: Long): Intent = Intent(context, DshService::class.java)
+            .setAction(ACTION_PHONE_BACK).setData(Uri.fromParts(PHONE_TASK_SCHEME, taskId.toString(), null))
 
         /** With [ACTION_INSTALL_DONE]: the unpack finished (true) or stopped. */
         const val EXTRA_INSTALL_OK = "ok"
@@ -220,7 +315,7 @@ class DshService : Service() {
             }
             val notification = Notification.Builder(context, INSTALL_CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat_dsh)
-                .setContentTitle(AppStrings.get(context, title))
+                .setContentTitle(PhoneNotificationMarker.label(AppStrings.get(context, title)))
                 .setContentText(AppStrings.get(context, text))
                 .setContentIntent(openApp(context, INSTALL_ALERT_ID))
                 .setAutoCancel(true)
@@ -243,7 +338,7 @@ class DshService : Service() {
             )
             val notification = Notification.Builder(context, ALERT_CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat_dsh)
-                .setContentTitle(AppStrings.get(context, R.string.service_stopped_title))
+                .setContentTitle(PhoneNotificationMarker.label(AppStrings.get(context, R.string.service_stopped_title)))
                 .setContentIntent(open)
                 .setAutoCancel(true)
                 .build()
@@ -254,7 +349,7 @@ class DshService : Service() {
         private fun buildInstallNotification(context: Context, upgrade: Boolean, percent: Int): Notification =
             Notification.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_dsh)
-                .setContentTitle(AppStrings.APP_NAME)
+                .setContentTitle(PhoneNotificationMarker.label(AppStrings.APP_NAME))
                 .setContentText(if (upgrade) AppStrings.get(context, R.string.service_updating) else AppStrings.get(context, R.string.service_preparing))
                 .setProgress(100, percent.coerceAtLeast(0), percent < 0)
                 .setContentIntent(openApp(context, NOTIFICATION_ID))
@@ -262,8 +357,10 @@ class DshService : Service() {
                 .setOnlyAlertOnce(true)
                 .build()
 
+        private const val IDLE_WAKELOCK_GRACE_MS = 8_000L
         private val notificationMain = Handler(Looper.getMainLooper())
         @Volatile private var running = false
+        @Volatile private var activeService: DshService? = null
 
         /**
          * A line about the voice model download (texts come from Dart, in the app's language): shown
@@ -277,6 +374,13 @@ class DshService : Service() {
             voiceLine = text?.take(120)
             voiceProgress = if (text == null) null else progress?.coerceIn(-1, 100)
             updateNotification(context)
+            refreshWakeLock()
+        }
+
+        fun refreshWakeLock() {
+            val service = activeService ?: return
+            if (Looper.myLooper() == Looper.getMainLooper()) service.syncWakeLock()
+            else notificationMain.post { activeService?.syncWakeLock() }
         }
 
         /** The service is in the foreground (so the controller may start DSH directly). */
@@ -294,9 +398,10 @@ class DshService : Service() {
             nm.notify(NOTIFICATION_ID, buildNotification(context, RuntimeController.get(context)))
         }
 
-        fun stopSelfIfRunning(context: Context, generation: Int) {
+        fun stopSelfIfRunning(context: Context, generation: Int, owner: String) {
             if (running) context.startService(Intent(context, DshService::class.java).setAction(ACTION_STOP)
-                .putExtra(EXTRA_STOP_GENERATION, generation))
+                .putExtra(EXTRA_STOP_GENERATION, generation)
+                .putExtra(EXTRA_STOP_OWNER, owner))
         }
 
         private fun ensureChannel(context: Context) {
@@ -339,7 +444,7 @@ class DshService : Service() {
                     context, 2, phoneStopIntent(context, phoneTask.id),
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
                 )
-                builder.addAction(Notification.Action.Builder(null, AppStrings.get(context, R.string.service_stop_phone), stopPhone).build())
+                builder.addAction(Notification.Action.Builder(null, PhoneNotificationMarker.label(AppStrings.get(context, R.string.service_stop_phone)), stopPhone).build())
             }
             // Phone control speaks first; then a voice model download (with its bar).
             val voice = if (phoneLine == null) voiceLine else null
@@ -348,12 +453,94 @@ class DshService : Service() {
             if (voice != null) builder.setOnlyAlertOnce(true)
             return builder
                 .setSmallIcon(R.drawable.ic_stat_dsh)
-                .setContentTitle(AppStrings.APP_NAME)
+                .setContentTitle(PhoneNotificationMarker.label(AppStrings.APP_NAME))
                 .setContentText(phoneLine ?: voice ?: text)
                 .setOngoing(true)
                 .setContentIntent(open)
-                .addAction(Notification.Action.Builder(null, AppStrings.get(context, R.string.service_stop), stop).build())
+                .addAction(Notification.Action.Builder(null, PhoneNotificationMarker.label(AppStrings.get(context, R.string.service_stop)), stop).build())
                 .build()
+        }
+    }
+}
+
+internal fun dshServiceNeedsWakeLock(
+    installing: Boolean,
+    phase: RuntimeController.Phase?,
+    turnRunning: Boolean,
+    phoneTaskActive: Boolean,
+    voiceDownloadActive: Boolean,
+    protectionEnabled: Boolean = false,
+): Boolean = installing ||
+    phase == RuntimeController.Phase.INSTALLING ||
+    phase == RuntimeController.Phase.STARTING ||
+    turnRunning ||
+    phoneTaskActive ||
+    voiceDownloadActive ||
+    protectionEnabled
+
+/**
+ * Demand-driven WakeLock gate (main-thread / single-threaded caller).
+ * Acquires immediately when active, waits [idleGraceMs] after becoming idle before releasing,
+ * and releases immediately on [releaseNow] (stop, foreground, or destroy).
+ */
+internal class DemandWakeLock(
+    private val idleGraceMs: Long,
+    private val acquire: () -> Boolean,
+    private val release: () -> Unit,
+    private val schedule: (Long, Runnable) -> Unit,
+    private val cancel: (Runnable) -> Unit,
+) {
+    private var held = false
+    private var releasePending = false
+    private var lastActive = false
+    private val releaseTask = Runnable {
+        releasePending = false
+        if (!lastActive && held) {
+            held = false
+            release()
+        }
+    }
+
+    val isHeld: Boolean get() = held
+    val isGracePending: Boolean get() = releasePending
+
+    fun update(active: Boolean) {
+        lastActive = active
+        if (active) {
+            if (releasePending) {
+                cancel(releaseTask)
+                releasePending = false
+            }
+            if (!held && acquire()) {
+                held = true
+            }
+            return
+        }
+        if (!held) return
+        if (idleGraceMs <= 0L) {
+            if (releasePending) {
+                cancel(releaseTask)
+                releasePending = false
+            }
+            held = false
+            release()
+            return
+        }
+        if (!releasePending) {
+            releasePending = true
+            schedule(idleGraceMs, releaseTask)
+        }
+    }
+
+    fun releaseNow() {
+        lastActive = false
+        if (releasePending) {
+            cancel(releaseTask)
+            releasePending = false
+        }
+        if (held) {
+            held = false
+            release()
         }
     }
 }

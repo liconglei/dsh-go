@@ -1,5 +1,5 @@
 // Risk notices: what happens before an action that widens what AI may do on
-// its own, or hands it private data (docs/design/risk-notices-and-ask-ai.md).
+// its own, or hands it private data.
 //
 //   high    每次确认  every time; the main key in the danger colour, nothing
 //                     to silence it
@@ -33,6 +33,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../state/ask_ai.dart';
 import '../../state/risk_notice_store.dart';
@@ -184,7 +185,11 @@ enum RiskChoice {
 /// Shows [notice] (a medium one only until it was confirmed with 「不再提示」)
 /// and resolves true to go ahead. 「问 AI」 resolves false and opens the
 /// question in a new conversation.
-Future<bool> confirmRisk(BuildContext context, RiskNotice notice) async {
+Future<bool> confirmRisk(
+  BuildContext context,
+  RiskNotice notice, {
+  ValueChanged<ModalRoute<Object?>>? onRouteChanged,
+}) async {
   final container = ProviderScope.containerOf(context, listen: false);
   final store = container.read(riskNoticeStoreProvider);
   if (notice.level == RiskLevel.medium && await store.silenced(notice.id)) return true;
@@ -194,6 +199,7 @@ Future<bool> confirmRisk(BuildContext context, RiskNotice notice) async {
     context,
     dismissal: SheetDismissal.button,
     isScrollControlled: true,
+    onRouteChanged: onRouteChanged == null ? null : (route, _) => onRouteChanged(route),
     builder: (_) => RiskNoticeSheet(notice: notice, canAsk: ask != null),
   );
   switch (choice) {
@@ -312,7 +318,10 @@ class SilenceToggle extends StatelessWidget {
           child: InkWell(
             key: const ValueKey('risk-silence'),
             borderRadius: AppShape.radiusSm,
-            onTap: () => onChanged(!value),
+            onTap: () {
+              Feel.toggle(!value);
+              onChanged(!value);
+            },
             child: Padding(
               padding: const EdgeInsetsDirectional.only(end: 10),
               child: Row(
@@ -320,7 +329,7 @@ class SilenceToggle extends StatelessWidget {
                 children: [
                   Checkbox(
                     value: value,
-                    onChanged: (v) => onChanged(v ?? false),
+                    onChanged: feelCheck((v) => onChanged(v ?? false)),
                     materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     visualDensity: VisualDensity.compact,
                   ),

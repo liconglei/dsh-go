@@ -1,5 +1,5 @@
 // 宠物设置's 「App 外显示」 group (docs/design/pets.md §2.7, §6.4, §8): the
-// switch, 有事时显示 / 一直显示, 「未授权」 with a way back to the permission,
+// switch, 有事时显示 / 一直显示, 闲着时变淡, 「未授权」 with a way back to the permission,
 // 悬浮窗里显示 (the pixel pet or the companion from her room) with its 取景,
 // the restricted-settings guide on Android 13+, and 今天不再显示. Mounted by
 // `PetSettingsPage`.
@@ -57,6 +57,7 @@ class _PetOverlaySettingsSectionState extends ConsumerState<PetOverlaySettingsSe
     if (!s.native) return const SizedBox.shrink();
     final overlay = ref.read(petOverlayProvider.notifier);
     final on = s.working;
+    final refused = s.refused || (s.enabled && !s.permission.usable);
     // Sideloaded on Android 13+: the system switch may be greyed out until
     // 「允许受限制的设置」. Offered once a trip there came back empty.
     final restricted = s.refused && s.sdk >= 33 && s.permission != PetOverlayPermission.blocked;
@@ -64,7 +65,7 @@ class _PetOverlaySettingsSectionState extends ConsumerState<PetOverlaySettingsSe
       children: [
         SettingsSwitchTile(
           spot: Spots.petOutsideApp,
-          subtitle: s.refused ? l10n.botsPetNotAuthorized : null,
+          subtitle: refused ? l10n.botsPetNotAuthorized : null,
           value: on,
           onChanged: (v) => unawaited(v ? _turnOn(s) : overlay.turnOff()),
         ),
@@ -77,6 +78,17 @@ class _PetOverlaySettingsSectionState extends ConsumerState<PetOverlaySettingsSe
             onChanged: (v) => unawaited(overlay.setAlwaysShow(v)),
           ),
         ),
+        // The iOS picture-in-picture pet has no dimming of its own.
+        if (!s.ios)
+          ExpandReveal(
+            open: on,
+            child: SettingsSwitchTile(
+              spot: Spots.petOverlayFade,
+              subtitle: l10n.botsPetFadeIdleHint,
+              value: ref.watch(petPrefsProvider.select((p) => p.fade)),
+              onChanged: (v) => unawaited(ref.read(petPrefsProvider.notifier).setFade(v)),
+            ),
+          ),
         if (on) const _OverlayRendererTile(),
         if (on) const _OverlayFramingTile(),
         if (restricted)
@@ -102,7 +114,7 @@ class _PetOverlaySettingsSectionState extends ConsumerState<PetOverlaySettingsSe
 }
 
 /// 「悬浮窗里显示」: the pixel pet, or the companion from her room
-/// (docs/design/companion-floating.md). She can't be picked while her pack
+/// (docs/design/companion.md). She can't be picked while her pack
 /// is missing or broken, and the row says why; a choice already made can
 /// always be taken back.
 class _OverlayRendererTile extends ConsumerWidget {

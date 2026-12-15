@@ -15,7 +15,7 @@ import '../carrier/tunnel_carrier.dart';
 import '../channel/rpc_client.dart';
 import '../channel/secure_channel.dart';
 import '../crypto/noise_ik.dart';
-import '../protocol/control.dart' show maxRemoteCapabilityEntries;
+import '../protocol/control.dart' show maxRemoteCapabilityEntries, terminalConnectCodes;
 import '../pairing/device_pairing.dart';
 import '../server/server_api.dart';
 import '../state.dart';
@@ -26,10 +26,14 @@ import '../transport/webrtc_transport.dart';
 import '../util/bytes.dart';
 import 'secret_store.dart';
 
+part 'gateway_cache.dart';
+
 // Accounts using the same storage object and server keys share commit order.
 // An Expando does not keep an otherwise unreachable SecretStore alive.
 class _AccountStorageState {
   Future<void> credentialWrites = Future<void>.value();
+  Future<void> gatewayWrites = Future<void>.value();
+  final gatewayOwners = <String, Object>{};
   int signInEpoch = 0;
 }
 
@@ -425,8 +429,8 @@ class RemoteAccount {
   /// an unsupported Host stays full even if it gains support on reconnect.
   bool compactHistory;
 
-  /// How long a direct attempt may take to open its DataChannel before the
-  /// next path is tried (the Server's larger deadline is capped at 15 s).
+  /// Local DataChannel negotiation deadline when the Server does not provide
+  /// `webrtcFallbackTimeoutMs`; a supplied Server deadline takes precedence.
   final Duration directTimeout;
 
   /// Budget for each connection's fresh STUN/TURN credential request,
@@ -447,6 +451,9 @@ class RemoteAccount {
   Map<String, _Pin>? _pins;
   ({_Credentials owner, Future<String> result})? _refreshing;
   _ActiveConnection? _active;
+  int _connectEpoch = 0;
+  Future<void>? _retiringConnection;
+  bool _closed = false;
   final Map<String, DateTime> _directCooldown = {};
   final Map<String, DateTime> _turnCooldown = {};
   final Map<String, String> _networkHints = {};
@@ -687,11 +694,12 @@ class RemoteAccount {
   /// A newer committed sign-in retires further cleanup from this logout;
   /// a revoke or storage delete already issued cannot be undone here.
   Future<void> logout({bool revokeDevice = true}) async {
+    ++_connectEpoch;
     final epoch = _storageState.signInEpoch;
     bool isCurrent() => epoch == _storageState.signInEpoch;
     await _restore();
     if (!isCurrent()) return;
-    await _active?.close();
+    await _retireConnection(_active);
     if (!isCurrent()) return;
     final credentials = _credentials;
     if (revokeDevice && credentials != null) {
@@ -1131,7 +1139,7 @@ class RemoteAccount {
     try {
       return await action(token);
     } on RemoteApiException catch (error) {
-      if (!error.isAuthFailure) rethrow;
+      if (error.status == 403 || !error.isAuthFailure) rethrow;
       return action(await accessToken(forceRefresh: true));
     }
   }
@@ -1148,6 +1156,15 @@ class RemoteAccount {
 
   /// The client of the active connection, if any.
   DshClient? get activeClient => _active?.client;
+
+  // A newer selection or account teardown must also wait for the old
+  // connection when the first switch has already removed it from _active.
+  Future<void>? _retireConnection(_ActiveConnection? connection) {
+    if (connection != null) {
+      _retiringConnection ??= connection.close().whenComplete(() => _retiringConnection = null);
+    }
+    return _retiringConnection;
+  }
 
   /// Connects to [host] with end-to-end Noise encryption, directly
   /// ([peerConnector]) or through the Server Relay, and returns a ready
@@ -1171,15 +1188,26 @@ class RemoteAccount {
     Duration healthTimeout = const Duration(seconds: 10),
     DshTracer? tracer,
   }) async {
+    final epoch = ++_connectEpoch;
+    void requireCurrent() {
+      if (epoch != _connectEpoch || _closed) {
+        throw const RemoteConnectException(
+          RemoteFailure('CLIENT_CLOSED', 'The connection owner closed.', retryable: false),
+        );
+      }
+    }
+
     final historyMode = _HistoryMode(compactHistory);
     await _restore();
+    requireCurrent();
     final previous = _active;
     _active = null;
-    await previous?.close();
+    await _retireConnection(previous);
+    requireCurrent();
     late final RemoteTunnelCarrier carrier;
     carrier = RemoteTunnelCarrier(
       hostId: host.id,
-      open: (last) => _openHostSession(host, last, confirmNewHost, historyMode, () => carrier.isClosed),
+      open: (last) => _openHostSession(host, last, confirmNewHost, historyMode, () => carrier.isClosed, carrier.states),
       healthInterval: healthInterval,
       healthTimeout: healthTimeout,
       tracer: tracer,
@@ -1204,6 +1232,7 @@ class RemoteAccount {
     try {
       final outcome = await Future.any<Object?>([ready, failFast.future]);
       if (outcome is RemoteFailure) throw RemoteConnectException(outcome);
+      requireCurrent();
       return client;
     } on Object catch (error) {
       ready.ignore();
@@ -1228,13 +1257,25 @@ class RemoteAccount {
     HostTrustPrompt? confirm,
     _HistoryMode historyMode,
     bool Function() isCancelled,
+    Stream<RemoteConnectionState> ownerStates,
   ) async {
+    final identity = _identity;
+    final credentials = _credentials;
+    if (identity == null || credentials == null) {
+      throw const RemoteConnectException(
+        RemoteFailure('ACCOUNT_AUTH_REQUIRED', 'Sign in to the remote Server first.', retryable: false),
+      );
+    }
+    final route = _GatewayRoute(this, credentials, host.id);
+    bool cancelled() => isCancelled() || _identity != identity || _credentials?.account != credentials.account;
     try {
-      return await _openHostSessionOnce(host, previous, confirm, historyMode, isCancelled);
-    } on RemoteConnectException {
-      rethrow;
+      return await _openHostSessionOnce(host, previous, confirm, historyMode, cancelled, ownerStates, identity, route);
     } on Object catch (error) {
-      throw _asConnectException(error);
+      final exception = _asConnectException(error);
+      // A dead cached gateway may never send a migration hint. Let the mux
+      // rediscover on its normal next attempt, not a separate retry loop.
+      if (exception.failure.retryable && !cancelled()) route.invalidate();
+      throw exception;
     }
   }
 
@@ -1244,13 +1285,10 @@ class RemoteAccount {
     HostTrustPrompt? confirm,
     _HistoryMode historyMode,
     bool Function() isCancelled,
+    Stream<RemoteConnectionState> ownerStates,
+    _Identity identity,
+    _GatewayRoute route,
   ) async {
-    final identity = _identity;
-    if (identity == null || _credentials == null) {
-      throw const RemoteConnectException(
-        RemoteFailure('ACCOUNT_AUTH_REQUIRED', 'Sign in to the remote Server first.', retryable: false),
-      );
-    }
     final staleToken = previous?.code == 'TOKEN_EXPIRED' || previous?.code == 'AUTH_INVALID';
     var token = await accessToken(forceRefresh: staleToken);
 
@@ -1259,7 +1297,7 @@ class RemoteAccount {
     try {
       peer = await api.device(token, host.id);
     } on RemoteApiException catch (error) {
-      if (!error.isAuthFailure) rethrow;
+      if (error.status == 403 || !error.isAuthFailure) rethrow;
       token = await accessToken(forceRefresh: true);
       peer = await api.device(token, host.id);
     }
@@ -1277,15 +1315,24 @@ class RemoteAccount {
 
     // 2. Data plane: direct when enabled and negotiated, else the Relay
     // (refresh once when the token is refused).
+    route.gateway = await route.load() ??
+        await _withToken((current) {
+          token = current;
+          return api.discoverHostGateway(current, host.id);
+        });
     _TransportSelection selection;
     try {
-      selection = await _connectTransport(token, host.id, isCancelled);
+      selection = await _connectTransport(token, route, isCancelled);
     } on RemoteTransportException catch (error) {
       if (error.code != 'AUTH_INVALID' && error.code != 'TOKEN_EXPIRED') rethrow;
       token = await accessToken(forceRefresh: true);
-      selection = await _connectTransport(token, host.id, isCancelled);
+      selection = await _connectTransport(token, route, isCancelled);
     }
     final transport = selection.transport;
+    if (isCancelled()) {
+      await transport.close();
+      throw const RemoteTransportException('CLIENT_CLOSED', 'The connection owner closed.', retryable: false);
+    }
 
     // 3. Noise IK (client = initiator) against the pinned key.
     final channel = await SecureChannel.establish(
@@ -1296,12 +1343,16 @@ class RemoteAccount {
       hostDeviceId: host.id,
       hostIdentityKey: hostKey,
     );
+    if (isCancelled()) {
+      await channel.close();
+      throw const RemoteTransportException('CLIENT_CLOSED', 'The connection owner closed.', retryable: false);
+    }
     final rpc = RemoteRpcClient(channel);
     // A failed live carrier needs a fresh Noise session on a different path.
     // Cooldowns are short, account-local hints; no candidate or token is kept.
     unawaited(
       rpc.done.then((reason) {
-        if (!reason.retryable || reason.code == 'CLIENT_CLOSED') return;
+        if (!reason.retryable || isCancelled() || !route.isCurrent || route.migrated) return;
         final until = DateTime.now().add(const Duration(seconds: 45));
         switch (transport is WebRtcTransport ? transport.actualMode ?? transport.mode : transport.mode) {
           case RemoteTransportMode.lan || RemoteTransportMode.p2p:
@@ -1315,12 +1366,22 @@ class RemoteAccount {
       }),
     );
 
+    // Until the carrier installs this session, its close must retire Noise/lease
+    // even while a capability RPC is pending. The finally releases this handoff.
+    final ownerSub = ownerStates.listen((state) {
+      if (state.phase == RemoteConnectionPhase.closed) unawaited(rpc.close());
+    }, onDone: () => unawaited(rpc.close()));
     // 4. Capability probe: the first RPC must be harness.transport.describe.
     var probingCapabilities = true;
     try {
+      // Recovery may keep this Noise session only after the RPC receiver exists.
+      if (transport is LeaseAwareTransport) transport.markSecureReady();
       final description = asMap(
         await rpc.call('harness.transport.describe', const <String, Object?>{}, timeout: const Duration(seconds: 10)),
       );
+      if (isCancelled()) {
+        throw const RemoteTransportException('CLIENT_CLOSED', 'The connection owner closed.', retryable: false);
+      }
       probingCapabilities = false;
       final raw = description?['capabilities'];
       if (raw is! List ||
@@ -1354,6 +1415,10 @@ class RemoteAccount {
           ),
         );
       }
+      await rpc.negotiateSecureMessages(capabilities);
+      if (isCancelled()) {
+        throw const RemoteTransportException('CLIENT_CLOSED', 'The connection owner closed.', retryable: false);
+      }
       final supportsCompact = capabilities.contains('remote.history.compact.v1');
       final compact = historyMode.negotiated ?? (supportsCompact && historyMode.requested);
       if (compact && !supportsCompact) {
@@ -1369,6 +1434,9 @@ class RemoteAccount {
         final result = asMap(
           await rpc.call('remote.history.configure', {'compact': compact}, timeout: const Duration(seconds: 10)),
         );
+        if (isCancelled()) {
+          throw const RemoteTransportException('CLIENT_CLOSED', 'The connection owner closed.', retryable: false);
+        }
         if (result == null || result.length != 1 || result['compact'] is! bool || result['compact'] != compact) {
           throw const RemoteConnectException(
             RemoteFailure('INVALID_MESSAGE', 'The Host returned an invalid history configuration.', retryable: false),
@@ -1377,7 +1445,9 @@ class RemoteAccount {
       }
       historyMode.negotiated = compact;
       setup.stop();
+      if (!rpc.isClosed) route.remember();
       RemoteNetworkDiagnostics snapshot() => RemoteNetworkDiagnostics(
+        gatewayLane: route.gateway == serverUrl ? RemoteGatewayLane.primary : RemoteGatewayLane.other,
         transportMode: transport is WebRtcTransport ? transport.actualMode : transport.mode,
         connectionDuration: setup.elapsed,
         roundTripTime: transport is WebRtcTransport ? transport.roundTripTime : null,
@@ -1404,7 +1474,11 @@ class RemoteAccount {
         },
       );
     } on RemoteRpcException catch (error) {
+      final closed = channel.closedReason;
       await rpc.close();
+      if (error.isLocal && closed != null) {
+        throw _asConnectException(SecureChannelException(closed.code, closed.message, retryable: closed.retryable));
+      }
       if (probingCapabilities && error.code == 'METHOD_NOT_FOUND') {
         throw const RemoteConnectException(
           RemoteFailure(
@@ -1414,25 +1488,25 @@ class RemoteAccount {
           ),
         );
       }
-      throw RemoteConnectException(
-        RemoteFailure(error.code, error.message, retryable: error.retryable || error.isLocal),
-      );
+      throw _asConnectException(error);
     } on Object {
       await rpc.close();
       rethrow;
+    } finally {
+      await ownerSub.cancel();
     }
   }
 
-  /// Tries LAN/P2P without relay candidates, then TURN with relay-only ICE,
-  /// then the Relay. Each failed stage gets a fresh authorized connection:
-  /// the Host may still hold state for the old one. Noise always starts only
-  /// after the final data plane is chosen. Recent failures skip the bad path
+  /// Tries LAN/P2P, then TURN on a fresh tunnel (the Host accepts one offer per
+  /// tunnel). An unopened RTC failure can select Relay on that same tunnel.
+  /// Noise starts only after selection. Recent failures skip the bad path
   /// for 45 seconds; a changed native network hint clears that cooldown.
-  Future<_TransportSelection> _connectTransport(String token, String hostId, bool Function() isCancelled) async {
+  Future<_TransportSelection> _connectTransport(String token, _GatewayRoute route, bool Function() isCancelled) async {
+    final hostId = route.hostId;
     final connector = peerConnector;
     if (connector == null) {
       return _TransportSelection(
-        await _connectRelay(token, hostId, isCancelled: isCancelled),
+        await _connectRelay(token, route, isCancelled: isCancelled),
         RemoteNetworkFallbackReason.webrtcUnavailable,
       );
     }
@@ -1457,67 +1531,96 @@ class RemoteAccount {
     RemoteNetworkFallbackReason? reason = skipDirect ? RemoteNetworkFallbackReason.directRecentlyFailed : null;
     var wantDirect = !skipDirect && preferred.any((p) => p == RemoteTransportMode.lan || p == RemoteTransportMode.p2p);
     var wantTurn = !skipTurn && preferred.contains(RemoteTransportMode.turn);
-    // Credentials belong to a connectionId. A failed direct-stage lookup
-    // must not suppress a fresh lookup on the separately authorized TURN stage.
-    Future<List<RemoteIceServer>> fetchIce(String id) => api.turnCredentials(token, id);
+    // TURN refetches credentials for its new connectionId; a failed direct
+    // lookup must not suppress that separately authorized attempt.
+    Future<List<RemoteIceServer>> fetchIce(String id) => api.turnCredentials(token, id, gateway: route.gateway);
 
     if (!wantDirect && !wantTurn) {
-      return _TransportSelection(await _connectRelay(token, hostId, isCancelled: isCancelled), reason);
+      return _TransportSelection(await _connectRelay(token, route, isCancelled: isCancelled), reason);
     }
-    var control = await _connectRelay(token, hostId, direct: true, preferred: preferred, isCancelled: isCancelled);
+    var control = await _connectRelay(token, route, direct: true, preferred: preferred, isCancelled: isCancelled);
     if (control.directTransports.isEmpty) {
       return _TransportSelection(control, RemoteNetworkFallbackReason.webrtcUnavailable);
     }
-    wantDirect = wantDirect && control.directTransports.any((p) => p == 'lan' || p == 'p2p');
-    wantTurn = wantTurn && control.directTransports.contains('turn');
-    var directFailed = false;
-    if (wantDirect) {
-      try {
-        final rtc = await WebRtcTransport.negotiate(
-          control: control,
-          connector: connector,
-          iceServers: fetchIce,
-          timeout: directTimeout,
-          iceServersTimeout: iceServersTimeout,
-        );
-        return _TransportSelection(rtc, reason);
-      } on WebRtcUnavailable catch (error) {
-        directFailed = true;
-        reason = error.timedOut ? RemoteNetworkFallbackReason.directTimeout : RemoteNetworkFallbackReason.directFailed;
-        _directCooldown[hostId] = DateTime.now().add(const Duration(seconds: 45));
-        _notifyFallback(reason);
-      }
-      if (wantTurn) {
-        control = await _connectRelay(token, hostId, direct: true, preferred: preferred, isCancelled: isCancelled);
-      }
-    }
-    if (wantTurn) {
-      try {
-        final rtc = await WebRtcTransport.negotiate(
-          control: control,
-          connector: connector,
-          iceServers: fetchIce,
-          timeout: directTimeout,
-          iceServersTimeout: iceServersTimeout,
-          relayOnly: true,
-        );
-        return _TransportSelection(rtc, reason);
-      } on WebRtcUnavailable catch (error) {
-        if (error.turnUnavailable) {
-          reason ??= RemoteNetworkFallbackReason.turnUnavailable;
-        } else {
-          reason = error.timedOut ? RemoteNetworkFallbackReason.turnTimeout : RemoteNetworkFallbackReason.turnFailed;
-        }
-        _turnCooldown[hostId] = DateTime.now().add(const Duration(seconds: 45));
-        // Missing credentials should not duplicate the direct-stage reason.
-        if (!error.turnUnavailable || !directFailed) {
+    try {
+      wantDirect = wantDirect && control.directTransports.any((p) => p == 'lan' || p == 'p2p');
+      wantTurn = wantTurn && control.directTransports.contains('turn');
+      var directFailed = false;
+      var dataChannelOpened = false;
+      if (wantDirect) {
+        try {
+          final rtc = await WebRtcTransport.negotiate(
+            control: control,
+            connector: connector,
+            iceServers: fetchIce,
+            timeout: directTimeout,
+            iceServersTimeout: iceServersTimeout,
+          );
+          return _TransportSelection(rtc, reason);
+        } on WebRtcUnavailable catch (error) {
+          directFailed = true;
+          dataChannelOpened = error.dataChannelOpened;
+          reason = error.timedOut
+              ? RemoteNetworkFallbackReason.directTimeout
+              : RemoteNetworkFallbackReason.directFailed;
+          _directCooldown[hostId] = DateTime.now().add(const Duration(seconds: 45));
           _notifyFallback(reason);
         }
       }
-    } else if (!wantDirect) {
+      if (isCancelled()) {
+        throw const RemoteTransportException('CLIENT_CLOSED', 'The connection owner closed.', retryable: false);
+      }
+      if (wantTurn) {
+        if (directFailed) {
+          await control.close();
+          control = await _connectRelay(
+            token,
+            route,
+            direct: true,
+            preferred: const [RemoteTransportMode.turn, RemoteTransportMode.relay],
+            isCancelled: isCancelled,
+          );
+          if (control.directTransports.isEmpty) return _TransportSelection(control, reason);
+        }
+        try {
+          final rtc = await WebRtcTransport.negotiate(
+            control: control,
+            connector: connector,
+            iceServers: fetchIce,
+            timeout: directTimeout,
+            iceServersTimeout: iceServersTimeout,
+            relayOnly: true,
+          );
+          return _TransportSelection(rtc, reason);
+        } on WebRtcUnavailable catch (error) {
+          dataChannelOpened = error.dataChannelOpened;
+          if (error.turnUnavailable) {
+            reason ??= RemoteNetworkFallbackReason.turnUnavailable;
+          } else {
+            reason = error.timedOut ? RemoteNetworkFallbackReason.turnTimeout : RemoteNetworkFallbackReason.turnFailed;
+          }
+          _turnCooldown[hostId] = DateTime.now().add(const Duration(seconds: 45));
+          // Missing credentials should not duplicate the direct-stage reason.
+          if (!error.turnUnavailable || !directFailed) {
+            _notifyFallback(reason);
+          }
+        }
+      }
+      if (isCancelled()) {
+        throw const RemoteTransportException('CLIENT_CLOSED', 'The connection owner closed.', retryable: false);
+      }
+      if (dataChannelOpened && control.canUseRelay) {
+        // The Host already selected RTC and drops this tunnel when its peer closes.
+        await control.close();
+        control = await _connectRelay(token, route, isCancelled: isCancelled);
+      } else {
+        await control.selectRelay();
+      }
+      return _TransportSelection(control, reason);
+    } on Object {
       await control.close();
+      rethrow;
     }
-    return _TransportSelection(await _connectRelay(token, hostId, isCancelled: isCancelled), reason);
   }
 
   void _notifyFallback(RemoteNetworkFallbackReason reason) {
@@ -1530,15 +1633,24 @@ class RemoteAccount {
 
   Future<RelayTransport> _connectRelay(
     String token,
-    String hostId, {
+    _GatewayRoute route, {
     required bool Function() isCancelled,
     bool direct = false,
     List<RemoteTransportMode>? preferred,
   }) => RelayTransport.connect(
-    url: controlSocketUrl(serverUrl),
-    deviceId: _identity!.deviceId,
+    url: controlSocketUrl(route.gateway),
+    deviceId: route.deviceId,
+    onRediscoverGateway: route.rediscover,
     accessToken: token,
-    hostDeviceId: hostId,
+    refreshAccessToken: (forceRefresh) async {
+      try {
+        return await accessToken(forceRefresh: forceRefresh);
+      } on RemoteConnectException catch (error) {
+        final failure = error.failure;
+        throw RemoteTransportException(failure.code, failure.message, retryable: failure.retryable);
+      }
+    },
+    hostDeviceId: route.hostId,
     clientVersion: clientVersion,
     connector: _socketConnector,
     isCancelled: isCancelled,
@@ -1589,9 +1701,11 @@ class RemoteAccount {
 
   /// Closes the active connection and the HTTP client.
   Future<void> close() async {
-    await _active?.close();
+    _closed = true;
+    await _retireConnection(_active);
     _active = null;
-    await _connectionStates.close();
+    // A paused state observer must not retain the account's HTTP client.
+    unawaited(_connectionStates.close());
     api.close();
   }
 
@@ -1610,35 +1724,30 @@ class RemoteAccount {
 
 RemoteConnectException _asConnectException(Object error) => switch (error) {
   RemoteConnectException() => error,
-  RemoteApiException(:final code, :final message, :final retryable) => RemoteConnectException(
-    RemoteFailure(code, message, retryable: retryable || code == 'CONNECTION_FAILED' || code == 'HOST_OFFLINE'),
+  RemoteApiException(:final code, :final message, :final status, :final retryable) => RemoteConnectException(
+    RemoteFailure(
+      code,
+      message,
+      retryable:
+          status != 403 &&
+          !terminalConnectCodes.contains(code) &&
+          (retryable || code == 'CONNECTION_FAILED' || code == 'HOST_OFFLINE'),
+    ),
   ),
   RemoteTransportException(:final code, :final message, :final retryable) => RemoteConnectException(
-    RemoteFailure(code, message, retryable: retryable && !_terminalCodes.contains(code)),
+    RemoteFailure(code, message, retryable: retryable && !terminalConnectCodes.contains(code)),
   ),
   SecureChannelException(:final code, :final message, :final retryable) => RemoteConnectException(
-    RemoteFailure(code, message, retryable: retryable && !_terminalCodes.contains(code)),
+    RemoteFailure(code, message, retryable: retryable && !terminalConnectCodes.contains(code)),
   ),
-  RemoteRpcException(:final code, :final message) => RemoteConnectException(
-    RemoteFailure(code, message, retryable: true),
+  RemoteRpcException(:final code, :final message, :final isLocal, :final retryable) => RemoteConnectException(
+    RemoteFailure(code, message, retryable: (retryable || isLocal) && !terminalConnectCodes.contains(code)),
   ),
   NoiseSessionError(:final code, :final message) => RemoteConnectException(
     RemoteFailure(code, message, retryable: false),
   ),
   ArgumentError() => RemoteConnectException(RemoteFailure('INVALID_ARGUMENT', '$error', retryable: false)),
   _ => RemoteConnectException(RemoteFailure('CONNECTION_FAILED', '$error', retryable: true)),
-};
-
-const Set<String> _terminalCodes = {
-  'CONNECTION_REPLACED',
-  'CONNECTION_REJECTED',
-  'PEER_IDENTITY_MISMATCH',
-  'MEMBERSHIP_REQUIRED',
-  'DEVICE_REVOKED',
-  'DEVICE_NOT_FOUND',
-  'CAPABILITY_NOT_SUPPORTED',
-  'UNSUPPORTED_VERSION',
-  'ACCOUNT_AUTH_REQUIRED',
 };
 
 // A client's transcript cache must not mix compact and full baselines.

@@ -19,6 +19,7 @@ import '../../../state/phone_state.dart';
 import '../../../state/plugin_config/plugin_config_state.dart';
 import '../../../state/plugins_state.dart';
 import '../../../state/sessions_state.dart';
+import '../../../state/slim_mode_state.dart';
 import '../../../state/workshop_dependencies.dart' show workshopOriginProvider;
 import '../../common/app_sheet.dart' show groupTitleStyle;
 import '../../common/ask_ai.dart';
@@ -73,6 +74,8 @@ String? unavailableReason(WidgetRef ref, SpotCondition? condition, L10n l10n) {
     SpotCondition.nativeUi => ref.watch(askAiAvailableProvider),
     SpotCondition.openChat => ref.watch(currentSessionProvider) != null,
     SpotCondition.workshopBuilt => ref.watch(workshopOriginProvider) != null,
+    SpotCondition.petsShown => ref.watch(slimModeProvider.select((s) => s.shows(SlimFeature.pets))),
+    SpotCondition.communityShown => ref.watch(slimModeProvider.select((s) => s.shows(SlimFeature.community))),
     SpotCondition.animationsOn =>
       !ref.watch(performanceDefaultsProvider.select((d) => d.reduceMotion)) &&
           !WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.disableAnimations,
@@ -102,8 +105,6 @@ class SettingsSearchPage extends ConsumerStatefulWidget {
 class _SettingsSearchPageState extends ConsumerState<SettingsSearchPage> {
   final _field = TextEditingController();
   final _focus = FocusNode();
-  static final _zh = lookupL10n(AppLocale.zhCN);
-  static final _en = lookupL10n(AppLocale.en);
 
   @override
   void dispose() {
@@ -135,6 +136,17 @@ class _SettingsSearchPageState extends ConsumerState<SettingsSearchPage> {
       unawaited(openSpot(context, spot, sessionId: session));
       return;
     }
+    // Put away by 精简模式: its switches, where it comes back.
+    final slim = ref.read(slimModeProvider);
+    bool putAway(SpotCondition? condition) => switch (condition) {
+      SpotCondition.petsShown => !slim.shows(SlimFeature.pets),
+      SpotCondition.communityShown => !slim.shows(SlimFeature.community),
+      _ => false,
+    };
+    if (putAway(spot.condition) || (!spot.isEntry && putAway(SettingsIndex.page(spot.page).condition))) {
+      unawaited(openSpot(context, Spots.slimMode, sessionId: session));
+      return;
+    }
     // Not there right now: the page it would be on, which says why.
     final page = spot.isEntry ? SettingsIndex.page(spot.opens!).parent ?? SettingsPageId.hub : spot.page;
     unawaited(
@@ -158,17 +170,10 @@ class _SettingsSearchPageState extends ConsumerState<SettingsSearchPage> {
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     final query = _field.text;
-    final extra = ref.watch(_pluginSpotsProvider);
+    ref.watch(_pluginSpotsProvider); // alive between searches, as before the index
     final androidFeatures = ref.watch(androidSystemFeaturesProvider);
-    List<SearchHit> search({required bool androidFeatures}) => searchSettings(
-      query,
-      spots: [...SettingsIndex.spots, ...extra],
-      features: ref.watch(featureSectionsProvider),
-      zh: _zh,
-      en: _en,
-      androidFeatures: androidFeatures,
-      ios: ref.watch(operatingSystemProvider) == 'ios',
-    );
+    List<SearchHit> search({required bool androidFeatures}) =>
+        ref.watch(_searchIndexProvider((androidFeatures: androidFeatures, locale: l10n.localeName))).search(query);
     final hits = query.trim().isEmpty ? const <SearchHit>[] : search(androidFeatures: androidFeatures);
     final session = ref.watch(currentSessionProvider);
     return AppPage(
@@ -254,6 +259,21 @@ class _SettingsSearchPageState extends ConsumerState<SettingsSearchPage> {
     ];
   }
 }
+
+typedef _IndexKey = ({bool androidFeatures, String locale});
+
+/// Catalog or language changes rebuild the index; query edits do not.
+/// Older plugin titles use AppLocale.current even when passed a locale.
+final _searchIndexProvider = Provider.autoDispose.family<SettingsSearchIndex, _IndexKey>(
+  (ref, key) => SettingsSearchIndex(
+    spots: [...SettingsIndex.spots, ...ref.watch(_pluginSpotsProvider)],
+    features: ref.watch(featureSectionsProvider),
+    zh: lookupL10n(AppLocale.zhCN),
+    en: lookupL10n(AppLocale.en),
+    androidFeatures: key.androidFeatures,
+    ios: ref.watch(operatingSystemProvider) == 'ios',
+  ),
+);
 
 /// A plugin's own settings form, found once the host has said it has one,
 /// under the name 设置 › 引擎参数 › 插件 lists it by (in both languages).

@@ -83,6 +83,8 @@ class _Wire extends DshCarrier {
   DshTracer? get tracer => null;
   @override
   Future<RpcResult> call(String endpoint, Map<String, Object?> args, {Duration? timeout}) {
+    // The chat's panels seed themselves; this probe is about stopping, so they stay empty.
+    if (endpoint == 'session/projections') return Future.value(const RpcOk(null));
     final call = _Call(endpoint, args);
     calls.add(call);
     if (real case final carrier?) {
@@ -464,6 +466,7 @@ void main() {
     final old = h.chat.sendNow(prompt);
     await until(() => a.wire.at('session/cancel').length == 1);
     a.wire.answer('session/cancel', 0);
+    a.events.add(const SessionStatusEvent('S', false));
     await until(() => a.wire.at('fileUploads/upload').length == 1);
     await h.use(b);
     await h.ready(b);

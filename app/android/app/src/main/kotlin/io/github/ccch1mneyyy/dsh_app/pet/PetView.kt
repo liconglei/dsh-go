@@ -6,9 +6,12 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.VelocityTracker
@@ -30,6 +33,9 @@ import kotlin.math.roundToInt
  * Touch, on the body ([PetFrames.hit]): drag moves the window, one tap plays with the pet, two in a
  * row open the conversation, a long press opens the menu. A touch that starts elsewhere in a grown
  * window does nothing.
+ *
+ * Tucked half past the edge, the sprite leans on it ([lean]): turned about the middle of its rest
+ * frame's foot, which is where the screen ends, so only the half off screen swings past the window.
  */
 @SuppressLint("ViewConstructor")
 internal class PetView(context: Context, private val listener: Listener) : FrameLayout(context) {
@@ -55,6 +61,9 @@ internal class PetView(context: Context, private val listener: Listener) : Frame
 
         /** A visibility notification actually delivered by the window system; not an occlusion guarantee. */
         fun onShownChanged(shown: Boolean)
+
+        /** The outgoing picture is gone; its part of the window can be released. */
+        fun onBlendEnd()
     }
 
     private val paint = Paint().apply { isFilterBitmap = false; isAntiAlias = false; isDither = false }
@@ -63,6 +72,24 @@ internal class PetView(context: Context, private val listener: Listener) : Frame
     private var sprites: PetSprites.Loaded? = null
     private var anim: PetAnimation? = null
     private var cell = -1
+
+    /** Whether an animation change may crossfade: the overlay's motion policy (reduce motion, paused). */
+    var blends = true
+        set(value) {
+            field = value
+            if (!value && fromAnim != null) {
+                fromAnim = null
+                post { listener.onBlendEnd() }
+                invalidate()
+            }
+        }
+
+    /** The picture fading out after an animation change (smooth art only), and since when. */
+    private var fromAnim: PetAnimation? = null
+    private var fromCell = -1
+    private var fadeStart = 0L
+    private val fadeOut = Paint()
+    private val fadeIn = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.ADD) }
     var companionGeometry: CompanionFloatGeometry? = null
         private set
     var companionBounds = FramePx(0, 0, 0, 0)
@@ -103,11 +130,23 @@ internal class PetView(context: Context, private val listener: Listener) : Frame
     /** The animation on screen (null before the first sheet arrives). */
     val shown: PetAnimation? get() = if (companionGeometry == null) anim else null
 
+    /** The previous animation still drawn during a crossfade. */
+    val fadingFrom: PetAnimation? get() = fromAnim
+
+    /** Degrees the sprite leans, clockwise; 0 upright. Her float leans on the stage instead. */
+    var lean = 0f
+        set(value) {
+            if (value == field) return
+            field = value
+            invalidate()
+        }
+
     fun setSprites(loaded: PetSprites.Loaded?) {
         sprites = loaded
         paint.isFilterBitmap = loaded?.pack?.crisp == false
         anim = null
         cell = -1
+        fromAnim = null
         frame = loaded?.frames?.rest ?: FramePx(0, 0, 0, 0)
         requestLayout()
         invalidate()
@@ -135,6 +174,12 @@ internal class PetView(context: Context, private val listener: Listener) : Frame
         if (s.sheet(animation) == null) return false
         val c = animation.frames.getOrNull(frameIndex)?.cell ?: return false
         if (animation === anim && c == cell) return true
+        val previous = anim
+        if (blends && previous != null && previous !== animation && cell >= 0 && !s.pack.pixelArt) {
+            fromAnim = previous
+            fromCell = cell
+            fadeStart = SystemClock.uptimeMillis()
+        }
         anim = animation
         cell = c
         invalidate()
@@ -172,6 +217,37 @@ internal class PetView(context: Context, private val listener: Listener) : Frame
         val s = sprites ?: return
         val a = anim ?: return
         if (cell < 0) return
+        val from = fromAnim
+        val t = (SystemClock.uptimeMillis() - fadeStart).toFloat() / BLEND_MS
+        val leaning = lean != 0f
+        if (leaning) {
+            val rest = s.frames.rest
+            canvas.save()
+            canvas.rotate(lean, (rest.left + rest.right) / 2f - frame.left, (rest.bottom - frame.top).toFloat())
+        }
+        if (from != null && t < 1f && s.sheet(from) != null) {
+            // Old × (1 − t) plus new × t in one layer: a true crossfade, the body never goes see-through.
+            val layer = canvas.saveLayer(null, null)
+            fadeOut.set(paint)
+            fadeOut.alpha = ((1f - t) * 255).roundToInt()
+            drawCell(canvas, s, from, fromCell, fadeOut)
+            fadeIn.isFilterBitmap = paint.isFilterBitmap
+            fadeIn.alpha = (t * 255).roundToInt()
+            drawCell(canvas, s, a, cell, fadeIn)
+            canvas.restoreToCount(layer)
+            postInvalidateOnAnimation()
+        } else {
+            if (from != null) {
+                fromAnim = null
+                // Resize after drawing, even when the player next wakes seconds from now.
+                post { listener.onBlendEnd() }
+            }
+            drawCell(canvas, s, a, cell, paint)
+        }
+        if (leaning) canvas.restore()
+    }
+
+    private fun drawCell(canvas: Canvas, s: PetSprites.Loaded, a: PetAnimation, cell: Int, paint: Paint) {
         val sheet = s.sheet(a) ?: return
         val r = sheet.perLogical
         val cw = (a.box.w * r).toInt()
@@ -335,5 +411,10 @@ internal class PetView(context: Context, private val listener: Listener) : Frame
         AccessibilityNodeInfo.ACTION_CLICK -> { listener.onTap(false); true }
         AccessibilityNodeInfo.ACTION_LONG_CLICK -> { listener.onLongPress(null, null); true }
         else -> super.performAccessibilityAction(action, arguments)
+    }
+
+    private companion object {
+        /** Crossfade between two animations of a smooth (non-pixel) pack; matches Dart's petBlend. */
+        const val BLEND_MS = 180f
     }
 }

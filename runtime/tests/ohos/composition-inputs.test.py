@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -30,7 +31,7 @@ class InputTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.config = json.loads((ROOT / 'runtime/ohos/package/composition.json').read_text())
         self.prefixes = {}
-        for name in ('dsh', 'process'):
+        for name in ('dsh', 'process', 'bridge'):
             prefix = self.root / name
             (prefix / 'node_modules/example').mkdir(parents=True)
             (prefix / 'package.json').write_text('{"name":"fixture"}\n')
@@ -54,9 +55,13 @@ class InputTests(unittest.TestCase):
         self.assertEqual(self.verify(), hashlib.sha256(self.receipt.read_bytes()).hexdigest())
 
     def test_same_package_version_does_not_excuse_changed_source(self):
-        (self.prefixes['dsh'] / 'node_modules/example/index.js').write_text('module.exports = 2;\n')
-        with self.assertRaisesRegex(ValueError, 'input bytes/file set changed'):
-            self.verify()
+        for prefix in self.prefixes.values():
+            source = prefix / 'node_modules/example/index.js'
+            before = source.read_bytes()
+            source.write_text('module.exports = 2;\n')
+            with self.assertRaisesRegex(ValueError, 'input bytes/file set changed'):
+                self.verify()
+            source.write_bytes(before)
 
     def test_added_and_removed_files_are_rejected(self):
         source = self.prefixes['process'] / 'node_modules/example/extra.json'
@@ -142,11 +147,12 @@ class DependencyPruningTests(unittest.TestCase):
                     'undici/LICENSE': b'undici fixture license\n',
                 }
                 development = {
-                    '@mixmark-io/domino/test/wpt/parser.html': b'<p>test only</p>\n',
                     'yaml/browser/index.js': b'export const browserOnly = true;\n',
                     'yaml/browser/package.json': b'{"type":"module"}\n',
                     'undici/docs/docs/api/Client.md': b'API documentation fixture\n',
                 }
+                if source == 'process':
+                    development['@mixmark-io/domino/test/wpt/parser.html'] = b'<p>test only</p>\n'
                 if source == 'dsh':
                     keep.update({
                         'openai/package.json': b'{"main":"./index.js"}\n',
@@ -223,6 +229,36 @@ class DeletionVariantTests(unittest.TestCase):
             self.assertEqual(len(data), row['size'])
             self.assertEqual(hashlib.sha256(data).hexdigest(), row['sha256'])
             self.assertNotEqual(row['sourceSha256'], row['sha256'])
+
+    def test_schedule_notification_takes_its_own_first_persistence_fence(self):
+        composition.deletion_variants(ROOT, self.prefix, self.output)
+        script = """
+import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
+const { createDeletionSeam } = await import(pathToFileURL(process.argv[1]));
+const unlocked = Promise.withResolvers(), waiting = Promise.withResolvers();
+let acquisitions = 0, notification;
+const seam = createDeletionSeam({ root: process.argv[2] }, {
+  async acquire() {
+    if (++acquisitions > 1) { waiting.resolve(); await unlocked.promise; }
+    return { async release() { unlocked.resolve(); } };
+  },
+});
+await seam.withMutation(async () => {
+  notification = seam.queueScheduleNotification(Promise.resolve(),
+    () => seam.materialize({ id: 'notice' }, () => 'persisted'));
+  // A detached notice must wait for its own lease, not inherit management's.
+  assert.equal(await Promise.race([
+    waiting.promise.then(() => 'waiting'), notification.then(() => 'persisted'),
+  ]), 'waiting');
+});
+assert.equal(await notification, 'persisted');
+assert.equal(acquisitions, 2);
+"""
+        result = subprocess.run(['node', '--input-type=module', '-e', script,
+                                 str(self.output / 'core.mjs'), str(self.root)],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_a_changed_prepared_companion_is_rejected_before_output(self):
         self.companion.write_bytes(self.companion.read_bytes() + b'\n')

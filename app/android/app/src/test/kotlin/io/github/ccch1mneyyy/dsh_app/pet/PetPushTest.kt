@@ -46,6 +46,11 @@ class PetPushTest {
     @Test fun applicationReduceMotionIsOptionalAndExplicit() {
         assertFalse(PetPush.fromMap(emptyMap<String, Any>(), now).reduceMotion)
         assertTrue(PetPush.fromMap(mapOf("reduceMotion" to true), now).reduceMotion)
+        // Older senders say nothing of fading or the app's sound and touch: as before, on.
+        val old = PetPush.fromMap(emptyMap<String, Any>(), now)
+        assertTrue(old.fade && old.alertSound && old.alertHaptics)
+        val off = PetPush.fromMap(mapOf("fade" to false, "alertSound" to false, "alertHaptics" to false), now)
+        assertFalse(off.fade || off.alertSound || off.alertHaptics)
         assertFalse(PetPush.fromMap(mapOf("reduceMotion" to "true"), now).reduceMotion)
         assertFalse(PetPush.fromMap(mapOf("reduceMotion" to false), now).reduceMotion)
     }
@@ -109,5 +114,12 @@ class PetPushTest {
         assertEquals("一二三四…", PetPush.clean("一二三四五六", 5))
         assertEquals("🐳🐳🐳🐳…", PetPush.clean("🐳".repeat(10), 5))
         assertNull(PetPush.clean(" \n ", 5))
+    }
+
+    @Test fun chatTextKeepsItsLines() {
+        assertEquals("第一行\n第二行\n\n第三 行", PetPush.cleanLines("  第一行 \r\n\t第二行\n\n\n\n第三\t行 ", 40))
+        assertEquals("一二\n三…", PetPush.cleanLines("一二\n三四五", 5))
+        assertEquals("first\nsecond\nthird", PetPush.cleanLines("first\rsecond\r\nthird", 40))
+        assertNull(PetPush.cleanLines(" \n\r\n ", 5))
     }
 }

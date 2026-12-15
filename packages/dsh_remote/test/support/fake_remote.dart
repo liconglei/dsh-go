@@ -19,6 +19,54 @@ import 'package:dsh_remote/src/util/bytes.dart';
 
 import 'fake_rtc.dart';
 
+// Keep the real socket behavior, but retain its registered receive callback to
+// deliver one old-generation frame after a replacement socket is established.
+class FakeControlSocket extends Stream<dynamic> implements WebSocket {
+  FakeControlSocket(this.socket);
+  final WebSocket socket;
+  void Function(dynamic)? _receive;
+
+  void inject(String frame) => _receive!(frame);
+
+  @override
+  StreamSubscription<dynamic> listen(
+    void Function(dynamic)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) {
+    _receive = onData;
+    return socket.listen(onData, onError: onError, onDone: onDone, cancelOnError: cancelOnError);
+  }
+
+  @override
+  Future<dynamic> close([int? code, String? reason]) => socket.close(code, reason);
+  @override
+  void add(dynamic data) => socket.add(data);
+  @override
+  void addError(Object error, [StackTrace? stackTrace]) => socket.addError(error, stackTrace);
+  @override
+  Future<dynamic> addStream(Stream<dynamic> stream) => socket.addStream(stream);
+  @override
+  void addUtf8Text(List<int> bytes) => socket.addUtf8Text(bytes);
+  @override
+  Future<dynamic> get done => socket.done;
+  @override
+  int? get closeCode => socket.closeCode == 4013 ? 1013 : socket.closeCode;
+  @override
+  String? get closeReason => socket.closeReason;
+  @override
+  String get extensions => socket.extensions;
+  @override
+  String? get protocol => socket.protocol;
+  @override
+  int get readyState => socket.readyState;
+  @override
+  Duration? get pingInterval => socket.pingInterval;
+  @override
+  set pingInterval(Duration? value) => socket.pingInterval = value;
+}
+
 class FakeDevice {
   FakeDevice(this.descriptor);
   Map<String, Object?> descriptor;
@@ -51,6 +99,13 @@ class FakeLink {
   String stage = 'pending';
   final Map<String, int> counters = {};
 
+  // connect.request mints per-device tickets. A matching lease request rotates
+  // leases; only that confirmed ticket authorizes hello recovery. Link removal
+  // or lease.close retires them; a fresh connection starts with empty maps.
+  final Map<String, String> recoveryTickets = {};
+  final Map<String, String> relayRecoveryTickets = {};
+  final Map<String, String> leases = {};
+
   /// Relay assignment per device id (`transport.relay.attach`).
   final Map<String, Map<String, Object?>> assignments = {};
 }
@@ -80,6 +135,13 @@ class FakeRemoteServer {
   final HttpServer _server;
   Uri get url => Uri.parse('http://127.0.0.1:${_server.port}');
 
+  /// Separate socket listener, sharing the account, links and Host directory.
+  Future<HttpServer> listenGateway() async {
+    final listener = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    listener.listen(_handle);
+    return listener;
+  }
+
   final Map<String, FakeDevice> devices = {};
   final Map<String, FakeToken> _tokens = {};
   final Set<String> _webTokens = {};
@@ -92,10 +154,14 @@ class FakeRemoteServer {
   Future<void> Function()? beforeQrPollResponse;
   Future<void> Function()? beforeAccountLookupResponse;
   Future<void> Function()? beforeRegistrationResponse;
+  String? registrationRateLimit;
+  Map<String, Object?> Function(String hostId)? gatewayForHost;
   Future<void> Function()? beforeRefreshRequest;
   Future<void> Function()? beforeRefreshResponse;
   Future<void> Function()? beforeRevokeResponse;
   bool failNextRevoke = false;
+  bool failNextRefresh = false;
+  bool dropNextHandshake = false;
   final responses = <({String method, String path, int status})>[];
   Duration accessTtl = const Duration(hours: 1);
   int refreshCount = 0;
@@ -257,6 +323,12 @@ class FakeRemoteServer {
         return error(401, 'ACCOUNT_AUTH_REQUIRED');
       }
       final device = ((await body())['device']! as Map).cast<String, Object?>();
+      if (registrationRateLimit case final text?) {
+        response.statusCode = 429;
+        response.write(text);
+        await response.close();
+        return;
+      }
       final old = devices[device['deviceId']];
       if (old != null && old.revoked) return error(403, 'DEVICE_REVOKED');
       if (old != null && old.descriptor['identityKey'] != device['identityKey']) {
@@ -267,6 +339,10 @@ class FakeRemoteServer {
       return json(200, _issue(device['deviceId']! as String));
     }
     if (request.method == 'POST' && path == '/api/v1/auth/refresh') {
+      if (failNextRefresh) {
+        failNextRefresh = false;
+        return error(503, 'SERVICE_UNAVAILABLE');
+      }
       final beforeRequest = beforeRefreshRequest;
       beforeRefreshRequest = null;
       if (beforeRequest != null) await beforeRequest();
@@ -285,6 +361,11 @@ class FakeRemoteServer {
     }
     final source = _authenticate(auth);
     if (source == null) return error(401, 'AUTH_INVALID');
+    const routing = '/api/v1/routing/hosts/';
+    if (request.method == 'GET' && path.startsWith(routing) && gatewayForHost != null) {
+      if (source.role != 'client') return error(403, 'MEMBERSHIP_REQUIRED');
+      return json(200, gatewayForHost!(Uri.decodeComponent(path.substring(routing.length))));
+    }
     if (request.method == 'DELETE' && path == '/api/v1/devices/self') {
       if (failNextRevoke) {
         failNextRevoke = false;
@@ -342,6 +423,21 @@ class FakeRemoteServer {
 
   /// Raw Control frames received from client devices.
   final List<String> clientControlFrames = [];
+
+  /// Opt-in current resume/lease support; all older fixtures keep their behavior.
+  bool controlResume = false;
+  bool acknowledgeLeases = true;
+
+  /// One-shot recovery rejection: retires the old link before a fresh hello.
+  bool rejectNextRecovery = false;
+
+  /// One-shot gate, cleared before awaiting; data sockets stay usable meanwhile.
+  Future<void> Function()? beforeRecoveryHelloAck;
+
+  /// One-shot lease-ack gate, cleared before awaiting; link removal retires it.
+  Future<void> Function()? beforeLeaseAck;
+  final List<Map<String, Object?>> clientHellos = [];
+  final List<Map<String, Object?>> leaseRequests = [];
 
   /// `relay` frames forwarded on Control sockets.
   int controlRelayFrames = 0;
@@ -458,6 +554,9 @@ class FakeRemoteServer {
 
   void _dropLink(FakeLink link, String code) {
     links.remove(link.id);
+    link.leases.clear();
+    link.recoveryTickets.clear();
+    link.relayRecoveryTickets.clear();
     for (final id in [link.host, link.client]) {
       final peer = peers[id];
       if (peer != null) {
@@ -474,17 +573,25 @@ class FakeRemoteServer {
     if (peer != null) unawaited(peer.ws.close(code == 'CONNECTION_REPLACED' ? 4003 : 4001, code));
   }
 
+  /// Drops only the Control socket; onDone retains a confirmed leased link.
+  Future<void> dropControl(String id, {int code = 4001, String reason = 'server shutdown'}) async {
+    // dart:io rejects sending 1013. FakeControlSocket decodes this private
+    // test code back to 1013 before the real Control close handler sees it.
+    await peers[id]!.ws.close(code == 1013 ? 4013 : code, reason);
+  }
+
   void _accept(WebSocket ws) {
     controlConnects++;
     FakePeer? peer;
     ws.listen(
-      (raw) {
+      (raw) async {
         try {
           if (peer?.role == 'client') clientControlFrames.add(raw as String);
           final frame = decodeControlFrame(raw as String);
           if (peer == null) {
             if (frame.type != 'hello') throw const ProtocolError('AUTH_REQUIRED');
             final p = frame.payload;
+            if (p['role'] == 'client') clientHellos.add(p);
             if (rejectHelloWith != null) {
               ws.add(
                 encodeControlFrame(ControlFrame('error', {'code': rejectHelloWith!, 'message': rejectHelloWith!})),
@@ -498,10 +605,34 @@ class FakeRemoteServer {
               unawaited(ws.close(4001, 'AUTH_INVALID'));
               return;
             }
-            disconnectPeer(device.id, 'CONNECTION_REPLACED');
+            final tickets = (p['recoveryTickets'] as List<Object?>?)?.cast<String>() ?? const <String>[];
+            if (tickets.isNotEmpty) {
+              final owned = links.values.where((link) => link.client == device.id || link.host == device.id).toList();
+              final valid =
+                  controlResume && tickets.every((ticket) => owned.any((link) => link.leases[device.id] == ticket));
+              if (rejectNextRecovery || !valid) {
+                rejectNextRecovery = false;
+                await ws.close(4012, 'recovery authorization rejected');
+                for (final link in owned) {
+                  _dropLink(link, 'CONNECTION_FAILED');
+                }
+                return;
+              }
+              // Replacing a socket after valid recovery must not replace its link.
+              final previous = peers.remove(device.id);
+              unawaited(previous?.ws.close(4003, 'CONNECTION_REPLACED'));
+            } else {
+              disconnectPeer(device.id, 'CONNECTION_REPLACED');
+            }
             final caps = (p['capabilities']! as List).cast<String>();
             final created = peer = FakePeer(ws, device.id, device.role, caps);
             peers[device.id] = created;
+            if (tickets.isNotEmpty) {
+              final gate = beforeRecoveryHelloAck;
+              beforeRecoveryHelloAck = null;
+              if (gate != null) await gate();
+              if (peers[device.id] != created || ws.closeCode != null) return;
+            }
             _send(created, 'hello.ack', {
               'protocol': 1,
               'serverVersion': 'fake/0.1.0',
@@ -510,6 +641,8 @@ class FakeRemoteServer {
               'maxControlFrameBytes': maxControlFrameBytes,
               'maxRelayFrameBytes': maxRelayFrameBytes,
               'capabilities': [
+                if (controlResume && caps.contains(webRtcResumeCapability)) webRtcResumeCapability,
+                if (controlResume && caps.contains(relayResumeCapability)) relayResumeCapability,
                 if (webrtc) ...webrtcTransports.where(caps.contains),
                 if (caps.contains('transport.relay')) 'transport.relay',
                 if (relayAttach && caps.contains('transport.relay.attach')) 'transport.relay.attach',
@@ -537,10 +670,29 @@ class FakeRemoteServer {
       onDone: () {
         final current = peer;
         if (current != null && peers[current.id] == current) {
-          disconnectPeer(current.id, 'CONNECTION_FAILED');
+          final leased = controlResume && links.values.any((link) => link.leases.containsKey(current.id));
+          if (leased) {
+            peers.remove(current.id);
+          } else {
+            disconnectPeer(current.id, 'CONNECTION_FAILED');
+          }
         }
       },
     );
+  }
+
+  Future<void> _ackLease(FakePeer peer, FakeLink link, Map<String, Object?> request) async {
+    final gate = beforeLeaseAck;
+    beforeLeaseAck = null;
+    if (gate != null) await gate();
+    if (links[link.id] != link || peers[peer.id] != peer || peer.ws.closeCode != null) return;
+    final rotated = link.leases[peer.id] = 'dshlease.${_secret()}';
+    _send(peer, 'connection.lease.ack', {
+      'connectionId': link.id,
+      'requestId': request['requestId'],
+      'ticket': rotated,
+      'leaseMs': controlLeaseMs,
+    });
   }
 
   void _route(FakePeer peer, ControlFrame frame) {
@@ -562,6 +714,18 @@ class FakeRemoteServer {
         }
         final link = FakeLink(uuidV7(), host.id, peer.id);
         links[link.id] = link;
+        if (controlResume) {
+          for (final id in [host.id, peer.id]) {
+            if (peer.capabilities.contains(webRtcResumeCapability) &&
+                host.capabilities.contains(webRtcResumeCapability)) {
+              link.recoveryTickets[id] = 'dshwr.${_secret()}';
+            }
+            if (peer.capabilities.contains(relayResumeCapability) &&
+                host.capabilities.contains(relayResumeCapability)) {
+              link.relayRecoveryTickets[id] = 'dshrr.${_secret()}';
+            }
+          }
+        }
         final attach =
             relayAttach &&
             peer.capabilities.contains('transport.relay.attach') &&
@@ -572,14 +736,33 @@ class FakeRemoteServer {
           'clientIdentityKey': devices[peer.id]!.descriptor['identityKey'],
           'authorization': 'account',
           'preferredTransports': webrtc ? p['preferredTransports'] : ['relay'],
+          'recoveryTicket': ?link.recoveryTickets[host.id],
+          'relayRecoveryTicket': ?link.relayRecoveryTickets[host.id],
           if (attach) ..._assign(link, host.id, peer.id),
         });
         if (attach) _assign(link, peer.id, host.id);
         return;
     }
     final link = links[p['connectionId']];
+    if (frame.type == 'connection.lease.close' && link == null) return;
     if (link == null || (peer.id != link.host && peer.id != link.client)) {
       throw const ProtocolError('CONNECTION_NOT_FOUND', 'CONNECTION_NOT_FOUND');
+    }
+    if (frame.type == 'connection.lease.close') {
+      _dropLink(link, 'CONNECTION_FAILED');
+      return;
+    }
+    if (frame.type == 'connection.lease.request') {
+      leaseRequests.add({...p, 'deviceId': peer.id});
+      final current = link.leases[peer.id];
+      final ticket = p['ticket'];
+      final valid = current == null
+          ? ticket == link.recoveryTickets[peer.id] || ticket == link.relayRecoveryTickets[peer.id]
+          : ticket == current;
+      if (!controlResume || link.stage != 'ready' || !valid) throw const ProtocolError('INVALID_MESSAGE');
+      if (!acknowledgeLeases) return;
+      unawaited(_ackLease(peer, link, p));
+      return;
     }
     final other = peers[peer.id == link.host ? link.client : link.host];
     if (other == null) throw const ProtocolError('CONNECTION_FAILED', 'CONNECTION_FAILED');
@@ -589,8 +772,16 @@ class FakeRemoteServer {
         if (frame.type == 'connect.rejected') links.remove(link.id);
         link.stage = 'accepted';
         final assignment = link.assignments[link.client];
-        if (frame.type == 'connect.accepted' && assignment != null) {
-          other.ws.add(encodeControlFrame(ControlFrame('connect.accepted', {...p, ...assignment})));
+        if (frame.type == 'connect.accepted' &&
+            (assignment != null ||
+                link.recoveryTickets.containsKey(link.client) ||
+                link.relayRecoveryTickets.containsKey(link.client))) {
+          _send(other, 'connect.accepted', {
+            ...p,
+            ...?assignment,
+            'recoveryTicket': ?link.recoveryTickets[link.client],
+            'relayRecoveryTicket': ?link.relayRecoveryTickets[link.client],
+          });
           return;
         }
       case 'transport.selected':
@@ -603,6 +794,11 @@ class FakeRemoteServer {
       case 'secure.handshake':
         final step = p['step'];
         if (step == 1 && peer.id == link.client && link.stage == 'accepted') {
+          if (dropNextHandshake) {
+            dropNextHandshake = false;
+            _dropLink(link, 'CONNECTION_FAILED');
+            return;
+          }
           link.stage = 'handshake';
         } else if (step == 2 && peer.id == link.host && link.stage == 'handshake') {
           link.stage = 'ready';
@@ -798,6 +994,10 @@ class FakeRemoteHost {
 
   /// Unary handlers by endpoint; default: `gateway/not-found`.
   final Map<String, Map<String, Object?> Function(Map<String, Object?> args)> handlers = {};
+  final Set<String> deniedEndpoints = {};
+
+  /// Optional unary reply gate, after execution but before the encrypted reply.
+  Future<void> Function(String endpoint)? beforeUnaryResponse;
 
   /// Called for each non-`$events` stream a client opens.
   void Function(FakeHostStream stream)? onOpen;
@@ -810,6 +1010,7 @@ class FakeRemoteHost {
 
   /// Every tunnel RPC method in order.
   final List<String> rpcMethods = [];
+  final unaryRequests = <Map<String, Object?>>[];
   final List<Map<String, Object?>> openedStreamParams = [];
   Future<Map<String, Object?>> Function(Map<String, Object?>)? transferRead;
 
@@ -818,6 +1019,7 @@ class FakeRemoteHost {
 
   /// Independent top-level workspace upload RPCs (plugin 0.6.2).
   Future<Object?> Function(String method, Map<String, Object?> params)? workspaceUpload;
+  Object? Function(String method, Map<String, Object?> params)? binaryRpc;
 
   /// Optional connection-scoped history configuration and its exact requests.
   Future<Object?> Function(Map<String, Object?> params)? configureHistory;
@@ -854,6 +1056,7 @@ class FakeRemoteHost {
       'accessToken': _tokens['accessToken'],
       'protocols': [1],
       'capabilities': [
+        if (server.controlResume) ...[webRtcResumeCapability, relayResumeCapability],
         if (webrtc) ...['transport.lan', 'transport.p2p', 'transport.turn'],
         'transport.relay',
         if (relayAttach) 'transport.relay.attach',
@@ -865,9 +1068,10 @@ class FakeRemoteHost {
   }
 
   Future<void> goOffline() async {
-    await _ws?.close();
+    final ws = _ws;
     _ws = null;
     connections.clear();
+    await ws?.close();
     await Future<void>.delayed(const Duration(milliseconds: 50));
   }
 
@@ -929,7 +1133,7 @@ class FakeRemoteHost {
         _completeHandshake(connection, p);
       case 'signal.offer':
         final connection = connections[p['connectionId']];
-        if (connection == null || !webrtc) return;
+        if (connection == null || !webrtc || connection.rtc != null || connection.selected) return;
         rtcOffers.add(connection.connectionId);
         final rtc = rtcNetwork!.answer(
           p['sdp']! as String,
@@ -1090,6 +1294,20 @@ class FakeRemoteHost {
         if (stallDescribe) return;
         if (describeUnsupported) return reject('METHOD_NOT_FOUND', 'Unknown method.');
         respond({'capabilities': capabilities});
+      case 'remote.secure.negotiate' ||
+          'workspace.read.binary.open' ||
+          'workspace.read.binary.chunk' ||
+          'workspace.download.open' ||
+          'workspace.download.chunk' ||
+          'workspace.download.close':
+        final handle = binaryRpc;
+        if (handle == null) return reject('METHOD_NOT_FOUND', 'Unknown binary method.');
+        final result = handle(method, params);
+        respond(result);
+        if (method == 'remote.secure.negotiate' && result is Map && result['maxMessageBytes'] == 16 * 1024 * 1024) {
+          connection.incoming.enableLargeMessages();
+          connection.outgoing.enableLargeMessages();
+        }
       case 'remote.history.configure':
         historyConfigurations.add((connection.connectionId, params));
         final configure = configureHistory;
@@ -1101,10 +1319,16 @@ class FakeRemoteHost {
         respond(await upload(method, params));
       case 'harness.remote.call':
         final endpoint = params['endpoint']! as String;
-        if (!harnessRemoteAllowlist.contains(endpoint)) {
+        if (!harnessRemoteAllowlist.contains(endpoint) || deniedEndpoints.contains(endpoint)) {
           return reject('METHOD_NOT_ALLOWED', 'Not allowed.');
         }
+        unaryRequests.add(params);
         final result = _dispatch(connection, endpoint, params['payload']);
+        final beforeResponse = beforeUnaryResponse;
+        if (beforeResponse != null) {
+          await beforeResponse(endpoint);
+          if (connections[connection.connectionId] != connection) return;
+        }
         final limit = directResponseLimit;
         if (limit != null && utf8.encode(jsonEncode(result)).length > limit) {
           return reject('RESPONSE_TOO_LARGE', 'Too large for a direct response.');
@@ -1117,7 +1341,7 @@ class FakeRemoteHost {
         }
         final streamId = params['streamId']! as String;
         final endpoint = params['endpoint']! as String;
-        if (!harnessRemoteAllowlist.contains(endpoint)) {
+        if (!harnessRemoteAllowlist.contains(endpoint) || deniedEndpoints.contains(endpoint)) {
           return reject('METHOD_NOT_ALLOWED', 'Not allowed.');
         }
         if (connection.streams.length >= 16) return reject('RATE_LIMITED', 'Too many streams.');
@@ -1162,6 +1386,7 @@ class FakeRemoteHost {
         final transfer = connection.transfers.remove(params['transferId'])!;
         final bytes = (transfer['chunks']! as List<List<int>>).expand((c) => c).toList();
         final request = (jsonDecode(utf8.decode(bytes)) as Map).cast<String, Object?>();
+        unaryRequests.add(request);
         final result = _dispatch(connection, request['endpoint']! as String, request['payload']);
         final encoded = utf8.encode(jsonEncode(result));
         if (encoded.length <= 2 * 1024 * 1024) {

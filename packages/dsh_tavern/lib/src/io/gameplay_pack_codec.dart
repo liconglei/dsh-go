@@ -45,10 +45,35 @@ Iterable<Map<String, Object?>> gameplayPackResources(Map<String, Object?> manife
   }
 }
 
+const _maxGameplayPackEntries = 4096;
+const _maxGameplayPackBytes = 128 * 1024 * 1024;
+
+/// Check central-directory metadata before ZipDecoder can read any content,
+/// including its eager symlink decoding. archive 4.6 also limits each actual
+/// decode to that entry's declared uncompressed size.
+void _checkGameplayPackSize(Uint8List bytes) {
+  var count = 0;
+  var remaining = _maxGameplayPackBytes;
+  for (final header in ZipDirectory().headers(InputMemoryStream(bytes), verify: true, files: false)) {
+    if (++count > _maxGameplayPackEntries) {
+      throw const FormatException('A gameplay pack cannot contain more than 4096 ZIP entries.');
+    }
+    if (((header.externalFileAttributes >> 16) & 0xf000) == 0xa000) {
+      throw const FormatException('A gameplay pack cannot contain symbolic links.');
+    }
+    final size = header.uncompressedSize;
+    if (size < 0 || size > remaining) {
+      throw const FormatException('A gameplay pack exceeds the 128 MiB uncompressed limit.');
+    }
+    remaining -= size;
+  }
+}
+
 /// dshpack v1: root pack.json plus exact relative-path files.
 /// castCard resources are complete CCv3 JSON envelopes; images or other
 /// containers can be retained as asset/opaque resources, without card import.
 DecodedGameplayPack decodeGameplayPack(Uint8List bytes) {
+  _checkGameplayPackSize(bytes);
   final names = <String>{};
   final archive = ZipDecoder().decodeBytes(
     bytes,
@@ -172,11 +197,16 @@ Uint8List encodeGameplayPack(Map<String, Object?> manifest, Map<String, Uint8Lis
 }
 
 String _contentDigest(Uint8List manifest, Map<String, Uint8List> files) {
-  final framed = BytesBuilder(copy: false);
+  late Digest digest;
+  final sink = sha256.startChunkedConversion(
+    ChunkedConversionSink<Digest>.withCallback((result) {
+      digest = result.single;
+    }),
+  );
   void frame(List<int> value) {
     final length = ByteData(8)..setUint64(0, value.length, Endian.big);
-    framed.add(length.buffer.asUint8List());
-    framed.add(value);
+    sink.add(length.buffer.asUint8List());
+    sink.add(value);
   }
 
   frame(utf8.encode('dshpack-content-v1'));
@@ -186,5 +216,6 @@ String _contentDigest(Uint8List manifest, Map<String, Uint8List> files) {
     frame(utf8.encode(path));
     frame(files[path]!);
   }
-  return sha256.convert(framed.takeBytes()).toString();
+  sink.close();
+  return digest.toString();
 }

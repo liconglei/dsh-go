@@ -1,6 +1,5 @@
-// The active host's native plugin contributions (docs/design/native-plugins.md
-// §3.6): read once the host is connected, read again when a plugin is turned on
-// or off (the bridge's revisions key a cache, so an unchanged answer changes
+// The active host's native plugin contributions: read once the host is
+// connected, read again when a plugin is turned on or off (the bridge's revisions key a cache, so an unchanged answer changes
 // nothing on screen), and one multiplexed stream that sleeps 60 s after the app
 // leaves the foreground. Also what the person decided: surfaces switched off
 // per plugin, and the one-time 「要读取剪贴板」 notice. Nothing here runs until a
@@ -67,7 +66,8 @@ class _SystemLocales with WidgetsBindingObserver {
 /// What the app tells the bridge it can do (protocol §3.1).
 final nativeCapsProvider = Provider<DshGoCaps>(
   (ref) => DshGoCaps(
-    app: AppInfo.version.split('+').first,
+    // The bridge reads x.y.z; a beta (1.3.0-beta.1) counts as its release.
+    app: AppInfo.version.split('+').first.split('-').first,
     locale: ref.watch(nativeLocaleProvider),
     surfaces: DshGoSurfaces.all,
     components: ref.watch(nativeViewComponentsProvider),
@@ -220,7 +220,7 @@ final nativePluginTitleProvider = Provider.family<String, String>((ref, package)
   final bundle = ref.watch(
     installedPluginsProvider.select((s) => s.value?.where((b) => b.name == package).firstOrNull),
   );
-  return bundle?.title() ?? package;
+  return bundle?.title(ref.watch(nativeLocaleProvider)) ?? package;
 });
 
 // ── Stream ───────────────────────────────────────────────────────────────────

@@ -8,6 +8,7 @@ import '../../../l10n/l10n.dart';
 import '../../../state/drawer_view_state.dart';
 import '../../../state/session_attention_state.dart';
 import '../../common/capsule_chip.dart';
+import '../../common/edge_fade.dart';
 import '../../common/read_list_status.dart';
 import '../../theme/app_icons.dart';
 import '../../theme/theme.dart';
@@ -29,9 +30,11 @@ class DrawerFilterBar extends ConsumerWidget {
     if (scope == null || (scope.sessions.isEmpty && filter == DrawerFilter.all)) {
       return const SizedBox(width: double.infinity);
     }
-    final listed = {for (final s in scope.sessions) s.sessionId};
-    final pending = scope.readOnly ? 0 : ref.watch(pendingInteractionsProvider).keys.where(listed.contains).length;
-    final unread = scope.readOnly ? 0 : ref.watch(unreadSessionIdsProvider).where(listed.contains).length;
+    late final listed = {for (final s in scope.sessions) s.sessionId};
+    final pending = scope.readOnly
+        ? 0
+        : ref.watch(pendingInteractionsProvider).keys.where((id) => listed.contains(id)).length;
+    final unread = scope.readOnly ? 0 : ref.watch(unreadSessionIdsProvider).where((id) => listed.contains(id)).length;
     String label(DrawerFilter f) => switch (f) {
       _ when f == filter && scope.readOnly => readListHeading(f.label, scope.status),
       DrawerFilter.pending when pending > 0 => '${f.label} $pending',
@@ -43,27 +46,29 @@ class DrawerFilterBar extends ConsumerWidget {
     // fill (the capsule clears it only in dark mode).
     return Theme(
       data: theme.copyWith(canvasColor: Colors.transparent),
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.fromLTRB(10, 2, 10, 4),
-        child: Row(
-          children: [
-            for (final (i, f) in DrawerFilter.values.indexed) ...[
-              if (i > 0) const SizedBox(width: gap),
-              Semantics(
-                label: l10n.shellFilterLabel(label(f)),
-                selected: f == filter,
-                excludeSemantics: true,
-                button: true,
-                onTap: () => ref.read(drawerFilterProvider.notifier).set(f),
-                child: CapsuleChoiceChip(
-                  label: label(f),
+      child: HorizontalEdgeFade(
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.fromLTRB(10, 2, 10, 4),
+          child: Row(
+            children: [
+              for (final (i, f) in DrawerFilter.values.indexed) ...[
+                if (i > 0) const SizedBox(width: gap),
+                Semantics(
+                  label: l10n.shellFilterLabel(label(f)),
                   selected: f == filter,
-                  onSelected: () => ref.read(drawerFilterProvider.notifier).set(f),
+                  excludeSemantics: true,
+                  button: true,
+                  onTap: () => ref.read(drawerFilterProvider.notifier).set(f),
+                  child: CapsuleChoiceChip(
+                    label: label(f),
+                    selected: f == filter,
+                    onSelected: () => ref.read(drawerFilterProvider.notifier).set(f),
+                  ),
                 ),
-              ),
+              ],
             ],
-          ],
+          ),
         ),
       ),
     );
