@@ -73,9 +73,6 @@ final Map<SettingsPageId, List<String Function(L10n)>> _unlisted = {
   SettingsPageId.pets: [(l) => l.botsPetShowNow, (l) => l.botsPetSwitchDisabled, (l) => l.botsPetHiddenToday],
   SettingsPageId.remote: [
     (l) => l.remoteWebConsole,
-    // HTTP hosts are laid out as their own section, not a spot-anchored row.
-    (l) => l.remoteAddHttpHost,
-    (l) => l.remoteHttpDirect,
   ],
 };
 

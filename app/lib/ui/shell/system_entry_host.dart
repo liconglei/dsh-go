@@ -181,13 +181,13 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
         if (mounted) await _compose(request);
       case OpenChatEntry(:final host, :final sessionId, :final draftId):
         if (!await _showChat(current: current) || !current()) return;
-        if (host.kind == HostKind.ssh || host.kind == HostKind.http) {
+        if (host.kind == HostKind.ssh) {
           final selection = ref.read(currentSessionProvider.notifier).selectionRevision;
           await ref.read(hostsProvider.notifier).ready;
           if (!mounted || generation != _entryGeneration) return;
           if (ref.read(currentSessionProvider.notifier).selectionRevision != selection) return;
           final hosts = ref.read(hostsProvider);
-          if (hosts.byRef(host) == null) {
+          if (hosts.sshById(host.id) == null) {
             final problem = hosts.loaded ? appL10n.shellChatGone : appL10n.commonFailedTryAgain;
             ref.read(composeInboxProvider.notifier).push(ComposeRequest(problems: [problem]));
             return;

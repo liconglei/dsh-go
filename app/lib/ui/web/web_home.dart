@@ -216,22 +216,6 @@ class _WebHomeState extends ConsumerState<WebHome> {
         link: link,
         onSession: onSession,
       ),
-      HttpDshWeb(:final url, :final hostName, :final hostId) => WebViewPage(
-        // A new forward (reconnect) or layout switch: a new page.
-        key: ValueKey((link, url, phoneLayout)),
-        url: url,
-        title: context.l10n.webTitle,
-        subtitle: hostName,
-        // Android suspends the page in the background and its socket drops.
-        reloadAfterBackground: const Duration(seconds: 60),
-        dshWeb: true,
-        phoneLayout: phoneLayout,
-        leading: _handle,
-        root: true,
-        link: link,
-        onSession: onSession,
-        basicAuth: httpBasicAuthFor(ref, hostId),
-      ),
       // A new Noise session (a reconnect): a new page and lease.
       RelayDshWeb(:final carrier, :final session) => RemoteWebPage(
         key: ObjectKey(session),
@@ -401,13 +385,13 @@ class _WebEntryHostState extends ConsumerState<WebEntryHost> {
         );
       case OpenChatEntry(:final host, :final sessionId):
         if (!mounted || !await DiscardGuard.confirmLeave(context) || !mounted) return;
-        if (host.kind == HostKind.ssh || host.kind == HostKind.http) {
+        if (host.kind == HostKind.ssh) {
           final selection = ref.read(currentSessionProvider.notifier).selectionRevision;
           await ref.read(hostsProvider.notifier).ready;
           if (!mounted || generation != _entryGeneration) return;
           if (ref.read(currentSessionProvider.notifier).selectionRevision != selection) return;
           final hosts = ref.read(hostsProvider);
-          if (hosts.byRef(host) == null) {
+          if (hosts.sshById(host.id) == null) {
             final problem = hosts.loaded ? context.l10n.webChatGone : context.l10n.commonFailedTryAgain;
             ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(problem)));
             return;
