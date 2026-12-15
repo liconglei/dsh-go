@@ -1,10 +1,10 @@
 # Windows desktop release packages for the remote-only client (main_desktop.dart).
 # Not part of the PR gate: these are full builds that produce downloadable artifacts.
 #
-# x64 uses the stock flutter-action SDK. ARM64 uses the native windows-11-arm
-# runner and bootstraps Flutter from source, because Flutter does not publish a
-# Windows ARM64 SDK archive for flutter-action to download. No SDK patch is
-# needed: on an ARM64 host Flutter selects the ARM64 target by itself.
+# x64 and ARM64 both bootstrap Flutter from source: windows-latest lacks
+# `unzip`, so flutter-action's SDK archive download fails (exit 127). The ARM64
+# job uses the native windows-11-arm runner; on an ARM64/x64 host Flutter
+# selects the matching target by itself. No SDK patch is needed.
 name: Build Windows
 
 on:
@@ -35,12 +35,28 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+      # windows-latest lacks `unzip`, so flutter-action's SDK archive download
+      # fails (exit 127). Bootstrap Flutter from source like the ARM64 job.
+      - name: Checkout Flutter SDK source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          channel: stable
-          cache: false
-      - run: flutter config --enable-windows-desktop
+          repository: flutter/flutter
+          ref: ${{ env.FLUTTER_VERSION }}
+          path: .build/flutter
+          persist-credentials: false
+      - name: Bootstrap x64 Flutter
+        shell: pwsh
+        run: |
+          $flutterRoot = Join-Path $env:GITHUB_WORKSPACE '.build/flutter'
+          "FLUTTER_ROOT=$flutterRoot" >> $env:GITHUB_ENV
+          "$flutterRoot\bin" >> $env:GITHUB_PATH
+          & "$flutterRoot\bin\flutter.bat" config --enable-windows-desktop
+          if ($LASTEXITCODE -ne 0) { throw 'Flutter SDK bootstrap failed.' }
+          $dart = & "$flutterRoot\bin\cache\dart-sdk\bin\dart.exe" --version 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0 -or $dart -notmatch 'windows_x64') {
+            throw "Expected a native x64 Dart SDK: $dart"
+          }
+          Write-Output $dart
       # CI pins Flutter 3.47.7; the lock was generated locally on 3.50 and
       # test_api 0.7.14 needs the newer Dart SDK. Let pub resolve the one
       # compatible downgrade instead of failing the whole build.
