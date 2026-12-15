@@ -27,6 +27,7 @@ class DrawerConversationList extends ConsumerWidget {
     super.key,
     required this.onOpen,
     required this.onLongPress,
+    this.onSecondaryTap,
     this.onNewChat,
     this.leading,
     this.now,
@@ -41,6 +42,9 @@ class DrawerConversationList extends ConsumerWidget {
 
   /// A conversation's actions.
   final void Function(SessionSummary session) onLongPress;
+
+  /// Desktop right-click; falls back to [onLongPress]'s actions when absent.
+  final void Function(SessionSummary session, Offset position)? onSecondaryTap;
 
   /// Above everything when nothing is filtered or chosen (DS Bot's row).
   final Widget? leading;
@@ -98,6 +102,16 @@ class DrawerConversationList extends ConsumerWidget {
               : selecting
               ? () => selectionNotifier.toggle(id)
               : () => onLongPress(s),
+          onSecondaryTap: readOnly || selecting
+              ? null
+              : (position) {
+                  final handler = onSecondaryTap;
+                  if (handler != null) {
+                    handler(s, position);
+                  } else {
+                    onLongPress(s);
+                  }
+                },
         ),
       );
     }

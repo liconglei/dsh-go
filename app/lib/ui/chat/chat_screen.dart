@@ -5,6 +5,7 @@
 // floating-composer height sync and the "content scrolls under glass" layout.
 
 import 'dart:async';
+import 'dart:io' show File;
 import 'dart:math' as math;
 import 'dart:ui' show lerpDouble;
 
@@ -15,6 +16,7 @@ import 'package:flutter/scheduler.dart' show SchedulerBinding, SchedulerPhase;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../desktop/desktop_clipboard.dart' show readClipboardFiles, readClipboardImage;
 import '../agents/header_agents.dart' show HeaderBack;
 import '../common/edge_fade.dart';
 import '../engine/file_sharing_actions.dart';
@@ -1403,6 +1405,32 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     _addDrafts([DraftAttachment.sniff('${appL10n.fileImageName}.$extension', data)]);
   }
 
+  /// Windows: Flutter's keyboard content insertion is Android-only, so the
+  /// native runner reads the clipboard on Ctrl+V — either image pixels (a
+  /// screenshot) or files copied in Explorer (CF_HDROP).
+  Future<void> _pasteDesktopImage() async {
+    final bytes = await readClipboardImage();
+    if (bytes != null) {
+      if (!mounted) return;
+      _addDrafts([DraftAttachment.sniff('${appL10n.fileImageName}.png', bytes)]);
+      return;
+    }
+    // An image *file* copied in Explorer is CF_HDROP, not PNG/DIB. Read those
+    // paths as attachments. Unreadable paths are skipped rather than reported:
+    // a stale clipboard entry must not interrupt typing.
+    final paths = await readClipboardFiles();
+    if (paths.isEmpty || !mounted) return;
+    final picked = <DraftAttachment>[];
+    for (final path in paths) {
+      try {
+        final file = File(path);
+        final name = path.split(RegExp(r'[\\/]')).last;
+        picked.add(DraftAttachment.sniff(name, await file.readAsBytes()));
+      } catch (_) {}
+    }
+    if (picked.isNotEmpty && mounted) _addDrafts(picked);
+  }
+
   void _addDrafts(List<DraftAttachment> picked, {String? problem}) {
     final room = maxAttachments - _drafts.length;
     var heldBytes = totalAttachmentBytes(_drafts);
@@ -2769,6 +2797,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                         voice: _voice,
                                         onKeyEvent: _composerKey,
                                         onContentInserted: connected ? _pasteContent : null,
+                                        onPasteImage: connected ? _pasteDesktopImage : null,
                                         onStop: _stop,
                                         hasAttachments: _drafts.isNotEmpty,
                                         leading: TextFieldTapRegion(

@@ -58,6 +58,18 @@ import 'web_view_page.dart';
 /// handed over as base64 text).
 const maxWebComposeBytes = 16 * 1024 * 1024;
 
+/// The conversation the web page last reported (or was sent to). It outlives
+/// the page so a switch from the native interface can tell whether the page
+/// already restores the same conversation by itself.
+class WebLastSession extends Notifier<String?> {
+  @override
+  String? build() => null;
+
+  void remember(String? id) => state = id;
+}
+
+final webLastSessionProvider = NotifierProvider<WebLastSession, String?>(WebLastSession.new);
+
 /// 网页模式's home page.
 class WebHome extends ConsumerStatefulWidget {
   const WebHome({super.key, this.initial});
@@ -114,9 +126,12 @@ class _WebHomeState extends ConsumerState<WebHome> {
   }
 
   void _onSession(DshWebLink link, String? id) {
-    if (!identical(link, _link) || id == _webSession) return;
-    _webSession = id;
-    ref.read(currentSessionProvider.notifier).select(id);
+    if (!mounted || !identical(link, _link)) return;
+    if (id != _webSession) {
+      _webSession = id;
+      ref.read(currentSessionProvider.notifier).select(id);
+    }
+    ref.read(webLastSessionProvider.notifier).remember(id);
   }
 
   void _take(WebOpenRequest request) {
@@ -207,22 +222,6 @@ class _WebHomeState extends ConsumerState<WebHome> {
         carrier: carrier,
         session: session,
         leading: _handle(44),
-      ),
-      HttpDshWeb(:final url, :final hostName, :final hostId) => WebViewPage(
-        // A layout switch: a new page.
-        key: ValueKey((url, phoneLayout)),
-        url: url,
-        title: context.l10n.webTitle,
-        subtitle: hostName,
-        // Android suspends the page in the background and its socket drops.
-        reloadAfterBackground: const Duration(seconds: 60),
-        dshWeb: true,
-        phoneLayout: phoneLayout,
-        leading: _handle,
-        root: true,
-        link: _link,
-        onSession: onSession,
-        basicAuth: httpBasicAuthFor(ref, hostId),
       ),
       NoDshWeb(:final reason) => _NoWeb(reason: reason, handle: _handle),
     };
@@ -386,16 +385,13 @@ class _WebEntryHostState extends ConsumerState<WebEntryHost> {
         );
       case OpenChatEntry(:final host, :final sessionId):
         if (!mounted || !await DiscardGuard.confirmLeave(context) || !mounted) return;
-        // SSH and HTTP hosts are saved configs read asynchronously at cold
-        // start; the race guard and the gone-vs-not-yet-read answer apply to
-        // both. Local and relay have their own lifecycles.
-        if (host.kind == HostKind.ssh || host.kind == HostKind.http) {
+        if (host.kind == HostKind.ssh) {
           final selection = ref.read(currentSessionProvider.notifier).selectionRevision;
           await ref.read(hostsProvider.notifier).ready;
           if (!mounted || generation != _entryGeneration) return;
           if (ref.read(currentSessionProvider.notifier).selectionRevision != selection) return;
           final hosts = ref.read(hostsProvider);
-          if (hosts.byRef(host) == null) {
+          if (hosts.sshById(host.id) == null) {
             final problem = hosts.loaded ? context.l10n.webChatGone : context.l10n.commonFailedTryAgain;
             ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(problem)));
             return;

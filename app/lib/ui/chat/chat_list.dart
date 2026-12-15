@@ -1293,6 +1293,14 @@ class _ChatListState extends ConsumerState<ChatList> with TickerProviderStateMix
                     onNotification: _onMetrics,
                     child: NotificationListener<ScrollNotification>(
                       onNotification: _onScroll,
+                      // Desktop: a draggable scrollbar next to wheel/touch
+                      // scrolling. Always visible on desktop; mobile keeps the
+                      // platform's fade-out behaviour.
+                      child: Scrollbar(
+                        controller: _scroll,
+                        interactive: true,
+                        thumbVisibility: defaultTargetPlatform == TargetPlatform.windows,
+                        trackVisibility: false,
                       child: CustomScrollView(
                         controller: _scroll,
                         physics: _physics,
@@ -1340,6 +1348,7 @@ class _ChatListState extends ConsumerState<ChatList> with TickerProviderStateMix
                   ),
                 ),
               ),
+            ),
               // 浮层与阅读列边缘、与输入条之间都是 12(和顶栏、输入条同一层);
               // 手机上阅读列就是整屏宽。
               Positioned(

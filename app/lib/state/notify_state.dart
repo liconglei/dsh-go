@@ -509,7 +509,6 @@ class ChatAlertsController extends Notifier<ChatAlert?> {
     return switch (connection.kind) {
       HostKind.local => null,
       HostKind.ssh => HostRef.ssh(id),
-      HostKind.http => HostRef.http(id),
       HostKind.relay => HostRef.relay(id, name: active.id == id ? active.name : null),
     };
   }

@@ -1,0 +1,139 @@
+# Publish a release from CI-built artifacts without a local download/upload
+# round trip. Triggered by pushing a v*-windows tag on this branch; the release
+# body is read from docs/release-desktop.md at that tag.
+#
+#   write docs/release-desktop.md  (the reviewed notes)
+#   git add docs/release-desktop.md && git commit -m "release: <tag> notes"
+#   git tag <tag> && git push mine <tag>
+#
+# The artifacts are fetched from the latest successful Build Windows and Build
+# Android arm64 runs of windows-remote-client and attached directly.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*-windows'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Publish release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Check tag is free as a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" >/dev/null 2>&1; then
+            echo "::error::release ${TAG} already exists"
+            exit 1
+          fi
+
+      - name: Resolve and download artifacts from the latest successful builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: windows-remote-client
+          SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os, json, urllib.request, urllib.error
+
+          token = os.environ['GH_TOKEN']
+          repo = os.environ['REPO']
+          branch = os.environ['BRANCH']
+          sha = os.environ['SHA']
+          headers = {'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json', 'User-Agent': 'dsh-release'}
+
+          def api(url):
+              return json.load(urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30))
+
+          def successful_run(workflow):
+              # Only a build of the tagged commit is publishable. Fetching by
+              # workflow name alone can silently attach artifacts from another
+              # commit when a later run was cancelled or the notes commit did
+              # not trigger a build.
+              page = 1
+              while page <= 5:
+                  runs = api(f'https://api.github.com/repos/{repo}/actions/runs?branch={branch}&status=success&per_page=100&page={page}')['workflow_runs']
+                  for r in runs:
+                      if r['name'] == workflow and r['head_sha'] == sha:
+                          return r['id']
+                  if len(runs) < 100:
+                      break
+                  page += 1
+              raise SystemExit(f'no successful {workflow} run for {sha} on {branch}; build this commit first')
+
+          targets = [
+              ('dsh-windows-x64.zip', 'Build Windows', 'dsh-windows-x64'),
+              ('dsh-windows-arm64.zip', 'Build Windows', 'dsh-windows-arm64'),
+              ('dsh-android-arm64.zip', 'Build Android arm64', 'dsh-android-arm64'),
+          ]
+          os.makedirs('dist', exist_ok=True)
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+                  return None
+
+          no_redirect = urllib.request.build_opener(NoRedirect)
+          for filename, workflow, name in targets:
+              run = successful_run(workflow)
+              arts = api(f'https://api.github.com/repos/{repo}/actions/runs/{run}/artifacts')['artifacts']
+              art = next((a for a in arts if a['name'] == name), None)
+              if art is None:
+                  raise SystemExit(f'artifact {name} missing from run {run}')
+              if art['expired']:
+                  raise SystemExit(f'artifact {name} expired; rebuild commit {sha}')
+              aid = art['id']
+              # Resolve the signed blob URL without following the redirect,
+              # then download with no auth header (the blob rejects credentials).
+              blob = ''
+              try:
+                  no_redirect.open(urllib.request.Request(
+                      f'https://api.github.com/repos/{repo}/actions/artifacts/{aid}/zip', headers=headers), timeout=30)
+              except urllib.error.HTTPError as e:
+                  blob = e.headers.get('Location', '')
+                  if not blob:
+                      raise SystemExit(f'no download URL for {name}: HTTP {e.code} (artifact may be expired)')
+              if not blob:
+                  raise SystemExit(f'unexpected response for {name}: no redirect')
+              data = urllib.request.urlopen(urllib.request.Request(blob, headers={'User-Agent': 'dsh-release'}), timeout=300).read()
+              with open(f'dist/{filename}', 'wb') as f:
+                  f.write(data)
+              print(f'{filename}: {len(data)} bytes (artifact {aid} from run {run})', flush=True)
+          PY
+
+      - name: Verify artifacts are valid zips
+        run: |
+          set -euo pipefail
+          for f in dist/*.zip; do
+            unzip -tq "$f" >/dev/null || { echo "::error::bad zip: $f"; exit 1; }
+            echo "ok: $f ($(unzip -Z1 "$f" | wc -l) entries)"
+          done
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"; version="${version%-windows}"
+          title="DSH Go ${version} · Windows / Android 验证构建"
+          gh release create "$TAG" dist/*.zip \
+            --title "$title" --notes-file docs/release-desktop.md --prerelease
+          echo "published: $(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" -q .html_url)"
