@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../l10n/l10n.dart';
 import '../remote/computer/computer_link.dart';
 import '../remote/computer/computer_road.dart';
+import '../remote/http/direct_http_link.dart';
 import '../remote/link_status.dart';
 import '../remote/network_watch.dart';
 import '../remote/relay/relay_backend.dart';
@@ -250,6 +251,19 @@ final hostLinkProvider = Provider.autoDispose.family<HostLink?, HostRef>((ref, h
       _observeRemoteLink(ref, link, host.kind);
       ref.onDispose(() => unawaited(link.close()));
       return link;
+    case HostKind.http:
+      final url = ref.watch(hostsProvider.select((s) => s.httpById(host.id)?.url));
+      if (url == null) return null;
+      final config = ref.read(hostsProvider).httpById(host.id)!;
+      final hosts = ref.read(hostsProvider.notifier);
+      final link = DirectHttpLink(
+        config: config,
+        loadCookie: () => hosts.loadHttpCookie(config.id),
+        kicks: ref.read(networkKicksProvider),
+      );
+      _observeRemoteLink(ref, link, host.kind);
+      ref.onDispose(() => unawaited(link.close()));
+      return link;
     case HostKind.computer:
       final road = ref.watch(computerRoadProvider(host));
       if (road == null) return null;
@@ -344,6 +358,7 @@ final hostNameProvider = Provider.autoDispose.family<String?, HostRef>((ref, hos
   return switch (host.kind) {
     HostKind.local => appL10n.commonThisPhone,
     HostKind.ssh => ref.watch(hostsProvider.select((s) => s.sshById(host.id)?.name)),
+    HostKind.http => ref.watch(hostsProvider.select((s) => s.httpById(host.id)?.name)),
     HostKind.relay => ref.watch(relayAccountProvider.select((a) => a.value?.hostById(host.id)?.name)) ?? host.name,
     HostKind.computer =>
       host.isThisComputer
@@ -651,6 +666,12 @@ AsyncValue<HostConnection?> _connectionForHost(Ref ref, HostRef host) {
       return ref.watch(localConnectionProvider);
     case HostKind.ssh:
       final known = ref.watch(hostsProvider.select((s) => !s.loaded || s.sshById(host.id) != null));
+      if (!known) return ref.watch(localConnectionProvider);
+      final loaded = ref.watch(hostsProvider.select((s) => s.loaded));
+      if (!loaded) return ref.watch(hostsProvider.select((s) => s.readError)) ?? const AsyncLoading();
+      return ref.watch(remoteConnectionProvider(host));
+    case HostKind.http:
+      final known = ref.watch(hostsProvider.select((s) => !s.loaded || s.httpById(host.id) != null));
       if (!known) return ref.watch(localConnectionProvider);
       final loaded = ref.watch(hostsProvider.select((s) => s.loaded));
       if (!loaded) return ref.watch(hostsProvider.select((s) => s.readError)) ?? const AsyncLoading();

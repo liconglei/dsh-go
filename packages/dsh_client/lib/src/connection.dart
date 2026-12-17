@@ -9,6 +9,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'background_session_read.dart';
+import 'device_directory_hints.dart';
 import 'errors.dart';
 import 'json.dart';
 import 'mcp_trace.dart';
@@ -583,7 +584,11 @@ class DshConnection {
   /// A missing/expired cookie fails the upgrade with HTTP 401 and a fence
   /// failure with 403; both surface as [DshHttpException].
   Future<WebSocket> connectWebSocket(String path, {Duration? timeout}) async {
-    final headers = <String, Object>{if (cookie != null) 'Cookie': cookie!.header, 'Host': ?hostHeader};
+    final headers = <String, Object>{
+      if (cookie != null) 'Cookie': cookie!.header,
+      'Host': ?hostHeader,
+      ...deviceDirectoryHintHeaders(),
+    };
     final uri = webSocketUri(path);
     var abandoned = false;
     try {
